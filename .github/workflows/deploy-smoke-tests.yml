@@ -1,0 +1,134 @@
+name: Deploy Smoke Tests
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  VERSION: v1.0.0
+
+jobs:
+  unit:
+    name: Build and unit tests (Rust)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - name: Cache cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+      - name: Rust version
+        run: rustc --version && cargo --version
+      - name: Build
+        run: cargo build --release --locked
+      - name: Unit tests
+        run: cargo test --locked --bin tunnel
+
+  install:
+    name: Installer on Linux (asset download, setup, commands)
+    needs: unit
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+      - name: Build release binary
+        run: cargo build --release --locked
+      - name: Build the install package and checksums
+        run: |
+          set -euo pipefail
+          ver="${VERSION#v}"
+          asset="tunnel-${ver}-x86_64-unknown-linux-gnu.tar.gz"
+          mkdir -p dist/stage release
+          cp target/release/tunnel dist/stage/tunnel
+          tar -czf "release/$asset" -C dist/stage tunnel
+          (cd release && sha256sum "tunnel-${ver}-x86_64-unknown-linux-gnu.tar.gz" > "tunnel-${ver}-checksums.txt")
+          ls -l release
+          cat "release/tunnel-${ver}-checksums.txt"
+      - name: Serve the package over local HTTP
+        run: |
+          cd release
+          python3 -m http.server 18099 --bind 127.0.0.1 >/tmp/http.log 2>&1 &
+          sleep 1
+          curl -fsS -o /dev/null "http://127.0.0.1:18099/tunnel-${VERSION#v}-x86_64-unknown-linux-gnu.tar.gz"
+      - name: Run install.sh against the local package
+        run: |
+          sudo -E env \
+            "TUNNEL_PACKAGE_URL=http://127.0.0.1:18099/tunnel-${VERSION#v}-x86_64-unknown-linux-gnu.tar.gz" \
+            "TUNNEL_VERSION=${VERSION}" \
+            "TUNNEL_PREFIX=/tmp/tn-install" \
+            bash install.sh --role iran --public-addr 2001:db8::1 --tunnel-port 7000 --no-service
+      - name: Check installed files
+        run: |
+          set -euo pipefail
+          test -x /tmp/tn-install/bin/tunnel
+          test -x /usr/local/bin/tunnel
+          test -f /etc/tunnel/config.toml
+          grep -q 'role = "iran"' /etc/tunnel/config.toml
+          grep -q 'public_addr = "2001:db8::1"' /etc/tunnel/config.toml
+          tunnel --version
+          tunnel --help
+      - name: Check the commands (pair, new, list, setting, status)
+        run: |
+          set -euo pipefail
+          pair=$(tunnel pair)
+          echo "$pair" | grep -q '^tunnel://'
+          tunnel status --json | tee /tmp/status.json
+          python3 - <<'PY'
+          import json
+          data = json.load(open("/tmp/status.json"))
+          assert data["role"] == "iran", data
+          assert data["version"] == "1.0.0", data
+          assert data["public_addr"] == "2001:db8::1", data
+          print("status ok")
+          PY
+          tunnel new --name vless --local 443 --remote 443 --proto both
+          tunnel list --json | python3 -c '
+          import json, sys
+          data = json.load(sys.stdin)
+          assert len(data["tunnels"]) == 1, data
+          assert data["tunnels"][0]["name"] == "vless", data
+          print("list ok")
+          '
+          tunnel setting --tunnel-port 7443
+          grep -q 'tunnel_port = 7443' /etc/tunnel/config.toml
+          echo "commands ok"
+      - name: Uninstall
+        run: |
+          set -euo pipefail
+          tunnel uninstall --yes
+          test ! -e /etc/tunnel/config.toml
+          test ! -e /usr/local/bin/tunnel
+          test ! -e /tmp/tn-install/bin/tunnel
+          echo "uninstall ok"
+
+  smoke:
+    name: Smoke test over IPv6 (TCP + UDP, 100 connections)
+    needs: unit
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+      - name: Build release binary
+        run: cargo build --release --locked
+      - name: Run tests/smoke.sh
+        run: bash tests/smoke.sh
+      - name: Upload the binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: tunnel-x86_64-unknown-linux-gnu
+          path: target/release/tunnel

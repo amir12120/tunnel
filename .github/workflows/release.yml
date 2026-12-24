@@ -1,0 +1,84 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to publish (for example v1.0.0)"
+        required: true
+        default: "v1.0.0"
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  release:
+    name: Build and publish the release
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Release tag
+        run: |
+          set -euo pipefail
+          tag="${{ github.event.inputs.tag || github.ref_name }}"
+          echo "TAG=$tag" >> "$GITHUB_ENV"
+          echo "VER=${tag#v}" >> "$GITHUB_ENV"
+          echo "release $tag"
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-gnu, aarch64-unknown-linux-gnu
+      - name: Install cross tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq gcc-aarch64-linux-gnu
+      - name: Check the version matches Cargo.toml
+        run: |
+          set -euo pipefail
+          cargo_ver=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
+          echo "Cargo.toml version: $cargo_ver, tag: $VER"
+          [ "$cargo_ver" = "$VER" ] || { echo "Version mismatch: set version = \"$VER\" in Cargo.toml"; exit 1; }
+      - name: Unit tests
+        run: cargo test --locked --bin tunnel
+      - name: Build x86_64
+        run: cargo build --release --locked --target x86_64-unknown-linux-gnu
+      - name: Build aarch64
+        env:
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
+        run: cargo build --release --locked --target aarch64-unknown-linux-gnu
+      - name: Package assets and checksums
+        run: |
+          set -euo pipefail
+          mkdir -p release stage
+          package() {
+            target="$1"
+            binary="target/$target/release/tunnel"
+            cp "$binary" stage/tunnel
+            chmod 0755 stage/tunnel
+            tar -czf "release/tunnel-$VER-$target.tar.gz" -C stage tunnel
+          }
+          package x86_64-unknown-linux-gnu
+          package aarch64-unknown-linux-gnu
+          (cd release && sha256sum tunnel-*.tar.gz > "tunnel-$VER-checksums.txt")
+          file stage/tunnel
+          ls -l release
+          cat "release/tunnel-$VER-checksums.txt"
+      - name: Publish the GitHub release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ env.TAG }}
+          name: Tunnel ${{ env.TAG }}
+          generate_release_notes: true
+          body_path: CHANGELOG.md
+          files: |
+            release/tunnel-${{ env.VER }}-x86_64-unknown-linux-gnu.tar.gz
+            release/tunnel-${{ env.VER }}-aarch64-unknown-linux-gnu.tar.gz
+            release/tunnel-${{ env.VER }}-checksums.txt
+          fail_on_unmatched_files: true
+          # Published once; re-runs replace the files of the same tag.
+          overwrite_files: true
