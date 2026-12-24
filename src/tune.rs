@@ -219,14 +219,24 @@ fn detect_bbr(loaded_bbr3_module: &mut String) -> BbrStatus {
         ..BbrStatus::default()
     };
     status.available = available_cc();
-    if !status.available.iter().any(|a| a == "bbr" || a == "bbr3") {
-        load_module("tcp_bbr");
+    // A kernel with the separate BBRv3 module often has BBRv1 (`bbr`) too, so
+    // always try to load the bbr3 module before deciding.
+    if !status.available.iter().any(|a| a == "bbr3") {
+        let mut changed = false;
         if load_module("tcp_bbr3") {
             *loaded_bbr3_module = "tcp_bbr3".into();
+            changed = true;
         } else if load_module("bbr3") {
             *loaded_bbr3_module = "bbr3".into();
+            changed = true;
         }
-        status.available = available_cc();
+        if !status.available.iter().any(|a| a == "bbr" || a == "bbr3") {
+            load_module("tcp_bbr");
+            changed = true;
+        }
+        if changed {
+            status.available = available_cc();
+        }
     }
     let version = module_version();
     let (algo, version, source) = classify_bbr(&status.available, &version);

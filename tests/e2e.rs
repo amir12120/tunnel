@@ -19,6 +19,18 @@ fn free_port_v6() -> u16 {
     listener.local_addr().unwrap().port()
 }
 
+/// Get `count` different free IPv6 ports. All listeners stay open until the
+/// function returns, so the kernel cannot hand out the same port twice.
+fn free_ports_v6(count: usize) -> Vec<u16> {
+    let listeners: Vec<TcpListener> = (0..count)
+        .map(|_| TcpListener::bind((Ipv6Addr::LOCALHOST, 0)).unwrap())
+        .collect();
+    listeners
+        .iter()
+        .map(|listener| listener.local_addr().unwrap().port())
+        .collect()
+}
+
 fn free_port_v4() -> u16 {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     listener.local_addr().unwrap().port()
@@ -766,6 +778,168 @@ fn relay_reconnects_and_keeps_udp_session() {
         status["connected"] == true
     });
     assert_eq!(tcp_echo("::1", public_dual).unwrap(), b"TCP:ping");
+}
+
+/// Fake panel that returns every byte or datagram unchanged (raw echo).
+fn spawn_raw_echo(tcp_port: u16, udp_port: u16) -> Panel {
+    let tcp = std::thread::spawn(move || {
+        let listener = TcpListener::bind(("127.0.0.1", tcp_port)).unwrap();
+        for stream in listener.incoming().flatten() {
+            let mut stream = stream;
+            std::thread::spawn(move || {
+                let Ok(mut reader) = stream.try_clone() else { return };
+                let mut buf = [0u8; 32768];
+                loop {
+                    match reader.read(&mut buf) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            if stream.write_all(&buf[..n]).is_err() {
+                                break;
+                            }
+                        }
+                    }
+                }
+            });
+        }
+    });
+    let udp = std::thread::spawn(move || {
+        let socket = UdpSocket::bind(("127.0.0.1", udp_port)).unwrap();
+        let mut buf = [0u8; 65535];
+        loop {
+            if let Ok((n, peer)) = socket.recv_from(&mut buf) {
+                let _ = socket.send_to(&buf[..n], peer);
+            }
+        }
+    });
+    Panel {
+        _tcp_http: std::thread::spawn(|| {}),
+        _tcp_echo: tcp,
+        _udp_echo: udp,
+    }
+}
+
+fn udp_exchange(socket: &UdpSocket, server: SocketAddr, payload: &[u8]) -> Option<Vec<u8>> {
+    socket.send_to(payload, server).ok()?;
+    let mut buf = vec![0u8; 65535];
+    match socket.recv_from(&mut buf) {
+        Ok((n, from)) if from == server => Some(buf[..n].to_vec()),
+        _ => None,
+    }
+}
+
+#[test]
+fn many_inbounds_bulk_tcp_and_udp_datagram_sizes() {
+    if TcpListener::bind((Ipv6Addr::LOCALHOST, 0)).is_err() {
+        eprintln!("IPv6 loopback is not available; skipping e2e test");
+        return;
+    }
+    let root = temp_dir("bulk");
+    let iran = root.join("iran");
+    let foreign = root.join("foreign");
+    let tunnel_port = free_port_v6();
+    let api_iran = free_port_v4();
+    let api_foreign = free_port_v4();
+    let panel_port = free_tcp_udp_port();
+    let _panel = spawn_raw_echo(panel_port, panel_port);
+    std::thread::sleep(Duration::from_millis(200));
+
+    let tunnel_port_text = tunnel_port.to_string();
+    let api_iran_text = api_iran.to_string();
+    run_ok(
+        &iran,
+        &[
+            "setup", "--role", "iran", "--public-addr", "::1", "--tunnel-port", &tunnel_port_text,
+            "--api-port", &api_iran_text, "--no-service",
+        ],
+    );
+    let pair = run_ok(&iran, &["pair"]).trim().to_string();
+    let api_foreign_text = api_foreign.to_string();
+    run_ok(
+        &foreign,
+        &["setup", "--role", "foreign", "--pair", &pair, "--api-port", &api_foreign_text, "--no-service"],
+    );
+
+    // 20 inbounds plus one bulk inbound, TCP and UDP on each public port.
+    let public_ports = free_ports_v6(21);
+    let panel_text = panel_port.to_string();
+    for (index, port) in public_ports.iter().enumerate() {
+        let name = if index == 0 { "bulk".to_string() } else { format!("in-{}", index) };
+        let remote = port.to_string();
+        run_ok(
+            &foreign,
+            &["new", "--name", &name, "--local", &panel_text, "--remote", &remote, "--proto", "both"],
+        );
+    }
+    let list: serde_json::Value = serde_json::from_str(&run_ok(&foreign, &["list", "--json"])).unwrap();
+    assert_eq!(list["tunnels"].as_array().unwrap().len(), 21);
+
+    let bulk_public = public_ports[0];
+    let mut guard = Guard(Vec::new());
+    guard.0.push(spawn_daemon(&iran));
+    guard.0.push(spawn_daemon(&foreign));
+    wait_until("bulk public port", Duration::from_secs(25), || tcp_open("::1", bulk_public));
+    // Every inbound gets its public port.
+    for port in &public_ports[1..] {
+        wait_until("inbound public port", Duration::from_secs(25), || tcp_open("::1", *port));
+    }
+
+    // Status JSON on both sides reports all 42 proxies (21 tunnels x tcp+udp).
+    for (side, dir) in [("foreign", &foreign), ("iran", &iran)] {
+        let status: serde_json::Value =
+            serde_json::from_str(&run_ok(dir, &["status", "--json"])).unwrap();
+        let proxies = status["proxies"].as_array().unwrap();
+        assert_eq!(proxies.len(), 42, "{} proxies: {:?}", side, proxies.len());
+        for proxy in proxies {
+            assert_eq!(proxy["online"], true, "{} {:?}", side, proxy);
+        }
+    }
+
+    // 3 MiB over TCP through the multiplexed connection (> 1 MiB window, so
+    // the window credit and backpressure code must run several rounds).
+    let payload: Vec<u8> = (0..3 * 1024 * 1024).map(|i| (i % 251) as u8).collect();
+    let addr: SocketAddr = format!("[::1]:{}", bulk_public).parse().unwrap();
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(5)).unwrap();
+    stream.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+    stream.set_write_timeout(Some(Duration::from_secs(20))).unwrap();
+    let mut reader = stream.try_clone().unwrap();
+    let to_send = payload.clone();
+    let writer = std::thread::spawn(move || {
+        stream.write_all(&to_send).unwrap();
+        stream.flush().unwrap();
+        stream
+    });
+    let mut received = vec![0u8; payload.len()];
+    reader.read_exact(&mut received).unwrap();
+    let _stream = writer.join().unwrap();
+    assert!(received == payload, "3 MiB TCP echo differs");
+    drop(reader);
+
+    // UDP datagrams: 1400 bytes, zero bytes, oversize (dropped), and normal again.
+    let socket = UdpSocket::bind((Ipv6Addr::LOCALHOST, 0)).unwrap();
+    socket.set_read_timeout(Some(Duration::from_millis(1200))).unwrap();
+    let server: SocketAddr = format!("[::1]:{}", bulk_public).parse().unwrap();
+    let big: Vec<u8> = (0..1400).map(|i| (i % 251) as u8).collect();
+    assert_eq!(udp_exchange(&socket, server, &big), Some(big.clone()), "1400-byte datagram");
+    assert_eq!(udp_exchange(&socket, server, b""), Some(Vec::new()), "zero-length datagram");
+    // Larger than udp_packet_size (1500): the entry server drops it.
+    let oversize = vec![7u8; 1600];
+    assert_eq!(udp_exchange(&socket, server, &oversize), None, "oversize datagram must be dropped");
+    assert_eq!(udp_exchange(&socket, server, b"small"), Some(b"small".to_vec()), "normal datagram after drop");
+
+    // The same 1400-byte datagram also works on the last inbound.
+    let last: SocketAddr = format!("[::1]:{}", public_ports[20]).parse().unwrap();
+    assert_eq!(udp_exchange(&socket, last, &big), Some(big.clone()), "last inbound UDP");
+    assert_eq!(tcp_echo_raw("::1", public_ports[20], b"last-inbound"), b"last-inbound");
+}
+
+fn tcp_echo_raw(host: &str, port: u16, payload: &[u8]) -> Vec<u8> {
+    let addr: SocketAddr = format!("[{}]:{}", host, port).parse().unwrap();
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(5)).unwrap();
+    stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    stream.write_all(payload).unwrap();
+    let mut buf = vec![0u8; payload.len()];
+    stream.read_exact(&mut buf).unwrap();
+    buf
 }
 
 #[test]

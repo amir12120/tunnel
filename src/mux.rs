@@ -229,9 +229,13 @@ impl Window {
     }
 
     /// Wait until `bytes` of credit are available, then take them.
+    /// A zero-length UDP datagram needs no credit.
     pub async fn reserve(&self, bytes: usize) -> bool {
         let need = bytes as u32;
-        if bytes == 0 || bytes > MAX_PAYLOAD {
+        if bytes == 0 {
+            return !self.closed.load(Ordering::SeqCst);
+        }
+        if bytes > MAX_PAYLOAD {
             return false;
         }
         loop {
@@ -502,6 +506,21 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(30)).await;
         assert!(!blocked.is_finished());
         blocked.abort();
+    }
+
+    #[tokio::test]
+    async fn zero_length_datagram_needs_no_credit() {
+        let window = Window::new(0);
+        assert!(window.reserve(0).await);
+        window.close();
+        assert!(!window.reserve(0).await);
+        // A zero-length frame is valid (empty UDP datagram).
+        let (mut a, mut b) = tokio::io::duplex(256);
+        write_frame(&mut a, &Frame::data(3, Vec::new())).await.unwrap();
+        let frame = read_frame(&mut b).await.unwrap().unwrap();
+        assert_eq!(frame.kind, kind::DATA);
+        assert_eq!(frame.stream, 3);
+        assert!(frame.payload.is_empty());
     }
 
     #[tokio::test]
