@@ -579,9 +579,27 @@ fn menu_lists_options_and_manages_tunnels() {
     }
     assert!(!out.contains("Show pairing code"), "{}", out);
 
-    // Iran menu shows the pairing code entry.
+    // Iran menu: only the options that work on the entry server, renumbered.
     let out = pipe_menu(&iran, "0\n");
-    assert!(out.contains("11) Show pairing code"), "{}", out);
+    for label in [
+        "1) Status",
+        "2) Start",
+        "3) Stop",
+        "4) Restart",
+        "5) Logs",
+        "6) Edit settings",
+        "7) Show pairing code",
+        "8) Network tuning",
+        "9) Show config file",
+        "10) Update from GitHub",
+        "11) Uninstall Tunnel",
+        "0) Exit",
+    ] {
+        assert!(out.contains(label), "missing Iran menu entry {} in:\n{}", label, out);
+    }
+    for gone in ["New tunnel", "Edit tunnel", "Delete tunnel", "List tunnels", "Connect with pairing code"] {
+        assert!(!out.contains(gone), "Iran menu must not show {} in:\n{}", gone, out);
+    }
     assert!(out.contains("Iran entry server"), "{}", out);
 
     // New tunnel from the menu: option 2, local 443, remote 443, name vless, proto both.
@@ -623,8 +641,8 @@ fn menu_lists_options_and_manages_tunnels() {
     assert!(out.contains("No tunnels yet"), "{}", out);
     assert!(out.contains("Token length:"), "{}", out);
 
-    // Option 11 on the Iran server prints the pairing code.
-    let out = pipe_menu(&iran, "11\n0\n");
+    // Option 7 on the Iran server prints the pairing code.
+    let out = pipe_menu(&iran, "7\n0\n");
     let start = out
         .find("tunnel://")
         .unwrap_or_else(|| panic!("no pairing code in:\n{}", out));
@@ -669,6 +687,10 @@ fn menu_lists_options_and_manages_tunnels() {
     if !Path::new("/etc/systemd/system/tunnel.service").exists() {
         let out = pipe_menu(&foreign, "6\n7\n8\n0\n");
         assert!(out.contains("Tunnel service is not installed"), "{}", out);
+        // On the Iran server options 2, 3 and 4 are Start, Stop and Restart.
+        let out = pipe_menu(&iran, "2\n3\n4\n0\n");
+        assert!(out.contains("Tunnel service is not installed"), "{}", out);
+        assert!(!out.contains("New tunnel"), "{}", out);
     }
 
     // Tune now/rollback, update and uninstall need root: they answer without closing the menu.

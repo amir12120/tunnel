@@ -118,23 +118,40 @@ jobs:
           grep -q 'Batch result: 3 added, 0 updated, 0 unchanged, 0 failed.' /tmp/bulk1.out
           sudo tunnel new --ports 8443,2053 --proto udp | tee /tmp/bulk2.out
           grep -q 'Batch result: 0 added, 2 updated, 0 unchanged, 0 failed.' /tmp/bulk2.out
-          printf '2\n9443,9444\ntcp\n2\n9443,9444\nudp\n0\n' | sudo tunnel > /tmp/menu-bulk.out 2>&1
-          cat /tmp/menu-bulk.out
-          grep -q "Added tunnel 'vpn-9443': public 9443/tcp" /tmp/menu-bulk.out
-          grep -q "Added tunnel 'vpn-9444': public 9444/tcp" /tmp/menu-bulk.out
-          grep -q "Updated tunnel 'vpn-9443' to both" /tmp/menu-bulk.out
-          grep -q "Batch result: 0 added, 2 updated, 0 unchanged, 0 failed." /tmp/menu-bulk.out
           sudo tunnel list --json > /tmp/bulk-list.json
           python3 - <<'PY'
           import json
           data = json.load(open("/tmp/bulk-list.json"))
           tunnels = {t["name"]: t for t in data["tunnels"]}
-          for name, proto in [("vpn-8443", "both"), ("vpn-2053", "both"), ("vpn-2083", "tcp"), ("vpn-9443", "both"), ("vpn-9444", "both")]:
+          for name, proto in [("vpn-8443", "both"), ("vpn-2053", "both"), ("vpn-2083", "tcp")]:
               assert name in tunnels, sorted(tunnels)
               tunnel = tunnels[name]
               assert tunnel["proto"] == proto, tunnel
               assert tunnel["local_port"] == tunnel["remote_port"], tunnel
           print("bulk tunnels ok:", sorted(tunnels))
+          PY
+          # The Iran menu has no tunnel options, so the bulk menu add runs on a
+          # foreign config in its own directory.
+          pair=$(sudo tunnel pair)
+          sudo env TUNNEL_ETC=/tmp/tn-foreign/etc tunnel setup --role foreign --pair "$pair" --no-service
+          printf '2\n9443,9444\ntcp\n2\n9443,9444\nudp\n0\n' \
+            | sudo env TUNNEL_ETC=/tmp/tn-foreign/etc tunnel > /tmp/menu-bulk.out 2>&1
+          cat /tmp/menu-bulk.out
+          grep -q "Added tunnel 'vpn-9443': public 9443/tcp" /tmp/menu-bulk.out
+          grep -q "Added tunnel 'vpn-9444': public 9444/tcp" /tmp/menu-bulk.out
+          grep -q "Updated tunnel 'vpn-9443' to both" /tmp/menu-bulk.out
+          grep -q "Batch result: 0 added, 2 updated, 0 unchanged, 0 failed." /tmp/menu-bulk.out
+          sudo env TUNNEL_ETC=/tmp/tn-foreign/etc tunnel list --json > /tmp/menu-bulk-list.json
+          python3 - <<'PY'
+          import json
+          data = json.load(open("/tmp/menu-bulk-list.json"))
+          tunnels = {t["name"]: t for t in data["tunnels"]}
+          for name, proto in [("vpn-9443", "both"), ("vpn-9444", "both")]:
+              assert name in tunnels, sorted(tunnels)
+              tunnel = tunnels[name]
+              assert tunnel["proto"] == proto, tunnel
+              assert tunnel["local_port"] == tunnel["remote_port"], tunnel
+          print("menu bulk tunnels ok:", sorted(tunnels))
           PY
       - name: Network tuning apply, show and rollback
         run: |
@@ -151,13 +168,16 @@ jobs:
       - name: Interactive menu (all non-destructive options)
         run: |
           set -euo pipefail
-          printf '1\n5\n13\n11\n12\nverify\n12\nshow\n12\non\n12\noff\n12\ninterval\n30\n12\nbbr\nn\n12\nbbr\ny\n12\nmtu\nn\n12\nmtu\ny\n6\n7\n8\n0\n' \
+          printf '1\n9\n7\n8\nverify\n8\nshow\n8\non\n8\noff\n8\ninterval\n30\n8\nbbr\nn\n8\nbbr\ny\n8\nmtu\nn\n8\nmtu\ny\n2\n3\n4\n0\n' \
             | sudo tunnel > /tmp/menu.out 2>&1
           cat /tmp/menu.out
           for want in 'Iran entry server' 'vless' 'tunnel://' 'kernel:' 'result:' 'Hourly tuning is on.' \
             'Hourly tuning is off.' 'Tuning runs every 30 minutes.' 'BBR is off.' 'BBR is on.' \
             'MTU probing is off.' 'MTU probing is on.' 'Token length:' 'Tunnel service is not installed'; do
             grep -q "$want" /tmp/menu.out || { echo "missing menu output: $want"; exit 1; }
+          done
+          for gone in 'New tunnel' 'Edit tunnel' 'Delete tunnel' 'List tunnels'; do
+            if grep -q "$gone" /tmp/menu.out; then echo "Iran menu must not show: $gone"; exit 1; fi
           done
           sudo grep -q 'interval_min = 30' /etc/tunnel/config.toml
           echo "menu ok"
@@ -180,14 +200,14 @@ jobs:
           esac
           EOF
           chmod +x /tmp/fakebin/curl
-          printf '14\n0\n' | sudo env "PATH=/tmp/fakebin:$PATH" tunnel > /tmp/update.out 2>&1
+          printf '10\n0\n' | sudo env "PATH=/tmp/fakebin:$PATH" tunnel > /tmp/update.out 2>&1
           cat /tmp/update.out
           grep -q 'Updated to v9.9.9.' /tmp/update.out
           tunnel --version
       - name: Uninstall from the menu
         run: |
           set -euo pipefail
-          printf '15\ny\n0\n' | sudo tunnel > /tmp/uninstall.out 2>&1
+          printf '11\ny\n0\n' | sudo tunnel > /tmp/uninstall.out 2>&1
           cat /tmp/uninstall.out
           grep -q 'Tunnel removed' /tmp/uninstall.out
           test ! -e /etc/tunnel/config.toml

@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+* Menu on the Iran server: removed the tunnel options that do nothing there (new, edit, delete, list tunnels). The foreign server sends its tunnel list and the Iran server opens those public ports. The Iran menu is now: 1 Status, 2 Start, 3 Stop, 4 Restart, 5 Logs, 6 Edit settings, 7 Show pairing code, 8 Network tuning, 9 Show config file, 10 Update from GitHub, 11 Uninstall. The foreign menu keeps its numbers.
+* README (English and Persian): menu table shows Iran and foreign numbers side by side; the pairing code is menu option 7 on the Iran server.
+* Tests: end-to-end and install-job menu checks use the Iran numbering and check that the removed options are not shown on the Iran server.
+
 ## v1.0.2
 
 * Menu option 2 (New tunnel) now accepts one port or a comma-separated list of ports, for example `443,8443,2053`.

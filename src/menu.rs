@@ -376,32 +376,44 @@ pub fn menu() -> i32 {
         let mut cfg = Config::load();
         println!();
         commands::header(&cfg);
-        let items: Vec<(&str, &str)> = vec![
-            ("1", "Status"),
-            ("2", "New tunnel"),
-            ("3", "Edit tunnel"),
-            ("4", "Delete tunnel"),
-            ("5", "List tunnels"),
-            ("6", "Start"),
-            ("7", "Stop"),
-            ("8", "Restart"),
-            ("9", "Logs"),
-            ("10", "Edit settings (peer, port, token)"),
-            (
-                "11",
-                if cfg.role == "iran" {
-                    "Show pairing code"
-                } else {
-                    "Connect with pairing code"
-                },
-            ),
-            ("12", "Network tuning (BBR, sysctl, MTU)"),
-            ("13", "Show config file"),
-            ("14", "Update from GitHub"),
-            ("15", "Uninstall Tunnel"),
-        ];
-        for (key, label) in &items {
-            println!("  {}) {}", key, label);
+        // The Iran entry server does not manage tunnels: the foreign server
+        // sends its tunnel list and the entry server opens those public ports.
+        // So the Iran menu only shows the options that do something there.
+        let items: Vec<(&str, &str)> = if cfg.role == "iran" {
+            vec![
+                ("status", "Status"),
+                ("start", "Start"),
+                ("stop", "Stop"),
+                ("restart", "Restart"),
+                ("logs", "Logs"),
+                ("settings", "Edit settings (peer, port, token)"),
+                ("pair", "Show pairing code"),
+                ("tune", "Network tuning (BBR, sysctl, MTU)"),
+                ("config", "Show config file"),
+                ("update", "Update from GitHub"),
+                ("uninstall", "Uninstall Tunnel"),
+            ]
+        } else {
+            vec![
+                ("status", "Status"),
+                ("new", "New tunnel"),
+                ("edit", "Edit tunnel"),
+                ("delete", "Delete tunnel"),
+                ("list", "List tunnels"),
+                ("start", "Start"),
+                ("stop", "Stop"),
+                ("restart", "Restart"),
+                ("logs", "Logs"),
+                ("settings", "Edit settings (peer, port, token)"),
+                ("pair", "Connect with pairing code"),
+                ("tune", "Network tuning (BBR, sysctl, MTU)"),
+                ("config", "Show config file"),
+                ("update", "Update from GitHub"),
+                ("uninstall", "Uninstall Tunnel"),
+            ]
+        };
+        for (index, (_, label)) in items.iter().enumerate() {
+            println!("  {}) {}", index + 1, label);
         }
         println!("  0) Exit");
         let choice = match prompt("Select", "0") {
@@ -409,38 +421,46 @@ pub fn menu() -> i32 {
             Err(_) => return 0,
         };
         pause_hint();
-        match choice.as_str() {
-            "0" | "q" | "exit" => return 0,
-            "1" => {
+        if matches!(choice.as_str(), "0" | "q" | "exit") {
+            return 0;
+        }
+        let action = choice
+            .parse::<usize>()
+            .ok()
+            .and_then(|number| number.checked_sub(1))
+            .and_then(|index| items.get(index))
+            .map(|(action, _)| *action);
+        match action {
+            Some("status") => {
                 if cfg.role.is_empty() {
                     println!("  Run setup first.");
                 } else {
                     commands::cmd_status(&StatusArgs { json: false });
                 }
             }
-            "2" => menu_new(&mut cfg),
-            "3" => menu_edit(&mut cfg),
-            "4" => menu_delete(&mut cfg),
-            "5" => {
+            Some("new") => menu_new(&mut cfg),
+            Some("edit") => menu_edit(&mut cfg),
+            Some("delete") => menu_delete(&mut cfg),
+            Some("list") => {
                 commands::cmd_list(&ListArgs { json: false });
             }
-            "6" | "7" | "8" => {
+            Some("start") | Some("stop") | Some("restart") => {
                 if !service::available() || !service::unit_path().exists() {
                     println!("  Tunnel service is not installed (systemd unit not found).");
                     println!("  Install it first, or run the tunnel in the foreground with: sudo tunnel run");
                 } else {
-                    match choice.as_str() {
-                        "6" => commands::cmd_start(),
-                        "7" => commands::cmd_stop(),
+                    match action {
+                        Some("start") => commands::cmd_start(),
+                        Some("stop") => commands::cmd_stop(),
                         _ => commands::cmd_restart(),
                     };
                 }
             }
-            "9" => {
+            Some("logs") => {
                 commands::cmd_logs(&LogsArgs { lines: 40, follow: false });
             }
-            "10" => menu_settings(&mut cfg),
-            "11" => {
+            Some("settings") => menu_settings(&mut cfg),
+            Some("pair") => {
                 if cfg.role == "iran" {
                     commands::cmd_pair();
                 } else if cfg.role == "foreign" {
@@ -452,16 +472,16 @@ pub fn menu() -> i32 {
                     println!("  Run setup first.");
                 }
             }
-            "12" => menu_tune(&mut cfg),
-            "13" => show_config(&cfg),
-            "14" => {
+            Some("tune") => menu_tune(&mut cfg),
+            Some("config") => show_config(&cfg),
+            Some("update") => {
                 if !crate::util::is_root() {
                     println!("  Run update with sudo: sudo tunnel update");
                 } else {
                     commands::cmd_update(&UpdateArgs { force: false });
                 }
             }
-            "15" => {
+            Some("uninstall") => {
                 if !crate::util::is_root() {
                     println!("  Run uninstall with sudo: sudo tunnel uninstall");
                 } else {

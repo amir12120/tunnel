@@ -53,7 +53,7 @@ If you downloaded `install.sh` to a file, use `sudo bash install.sh --role iran 
 * `--public-addr`: public IPv6 address of this server (put in the pairing code).
 * `--tunnel-port`: port the foreign server connects to (default `7000`).
 
-Then copy the pairing code: `sudo tunnel pair` (or menu option 11).
+Then copy the pairing code: `sudo tunnel pair` (or menu option 7 on the Iran server).
 
 ### Foreign panel server
 
@@ -79,24 +79,26 @@ The menu is shown after install and again with `sudo tunnel`.
 
 ## Menu
 
-| Option | Action |
-| --- | --- |
-| 1 | Status |
-| 2 | New tunnel (one port, or a comma-separated list; each port becomes a `vpn-<port>` tunnel with the same port on both servers) |
-| 3 | Edit tunnel |
-| 4 | Delete tunnel |
-| 5 | List tunnels |
-| 6 | Start |
-| 7 | Stop |
-| 8 | Restart |
-| 9 | Logs |
-| 10 | Edit settings |
-| 11 | Show pairing code (Iran) / Connect with pairing code (foreign) |
-| 12 | Network tuning (BBR, sysctl, MTU; action: now / verify / rollback / show / on / off / interval / bbr / mtu) |
-| 13 | Show config file |
-| 14 | Update from GitHub |
-| 15 | Uninstall Tunnel |
-| 0 | Exit |
+The menu on the Iran server has only the options that work there. Tunnel management (new, edit, delete, list) is on the foreign server only: the foreign server sends its tunnel list and the Iran server opens those public ports.
+
+| Iran | Foreign | Action |
+| --- | --- | --- |
+| 1 | 1 | Status |
+| - | 2 | New tunnel (one port, or a comma-separated list; each port becomes a `vpn-<port>` tunnel with the same port on both servers) |
+| - | 3 | Edit tunnel |
+| - | 4 | Delete tunnel |
+| - | 5 | List tunnels |
+| 2 | 6 | Start |
+| 3 | 7 | Stop |
+| 4 | 8 | Restart |
+| 5 | 9 | Logs |
+| 6 | 10 | Edit settings |
+| 7 | 11 | Show pairing code (Iran) / Connect with pairing code (foreign) |
+| 8 | 12 | Network tuning (BBR, sysctl, MTU; action: now / verify / rollback / show / on / off / interval / bbr / mtu) |
+| 9 | 13 | Show config file |
+| 10 | 14 | Update from GitHub |
+| 11 | 15 | Uninstall Tunnel |
+| 0 | 0 | Exit |
 
 ## Commands
 
@@ -139,7 +141,7 @@ sudo tunnel status --json
 sudo tunnel tune --verify
 ```
 
-In menu option 2 and with `--ports`, each port of a comma-separated list (for example `443,8443,2053`) is a separate tunnel named `vpn-<port>` with the same port on the foreign panel and on the Iran server. You choose `tcp`, `udp` or `both` once for the whole list. If a port already exists with the other protocol, the tunnel becomes `both`; a port that already covers the protocol stays unchanged. Reserved or conflicting ports are reported and skipped, and the other ports are still added. The config is saved and the service restarted once per list.
+In menu option 2 on the foreign server and with `--ports`, each port of a comma-separated list (for example `443,8443,2053`) is a separate tunnel named `vpn-<port>` with the same port on the foreign panel and on the Iran server. You choose `tcp`, `udp` or `both` once for the whole list. If a port already exists with the other protocol, the tunnel becomes `both`; a port that already covers the protocol stays unchanged. Reserved or conflicting ports are reported and skipped, and the other ports are still added. The config is saved and the service restarted once per list.
 
 `new`, `edit` and `delete` save the config and restart the service when it is installed.
 On the foreign server the relay re-registers its inbounds on the Iran server immediately after restart.
