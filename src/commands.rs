@@ -784,6 +784,20 @@ pub fn cmd_logs(args: &LogsArgs) -> i32 {
 
 // -------------------------------------------------------------------- tune
 pub fn cmd_tune(args: &TuneArgs) -> i32 {
+    if args.verify {
+        println!("{}", tune::verify_text());
+        return 0;
+    }
+    if args.rollback {
+        if !util::is_root() {
+            die("Run tune --rollback with sudo.");
+        }
+        match tune::rollback() {
+            Ok(text) => println!("{}", text),
+            Err(e) => die(&e),
+        }
+        return 0;
+    }
     let mut cfg = Config::load();
     if cfg.role.is_empty() {
         die("Tunnel is not configured yet. Run: sudo tunnel setup");
@@ -839,6 +853,9 @@ pub fn cmd_tune(args: &TuneArgs) -> i32 {
         let report = tune::apply(&cfg);
         if !args.quiet {
             println!("{}", tune::summary(&report));
+        }
+        if report.errors.iter().any(|e| e.contains("tcp_congestion_control")) {
+            return 1;
         }
         return 0;
     }

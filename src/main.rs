@@ -7,6 +7,7 @@ mod config;
 mod entry;
 mod logger;
 mod menu;
+mod mux;
 mod protocol;
 mod relay;
 mod service;
@@ -199,6 +200,12 @@ pub struct TuneArgs {
     /// Print nothing unless there is an error
     #[arg(long)]
     pub quiet: bool,
+    /// Check which congestion control is available and what live sockets use
+    #[arg(long)]
+    pub verify: bool,
+    /// Undo the last tuning run (restore congestion control, qdisc, MTU, files)
+    #[arg(long)]
+    pub rollback: bool,
 }
 
 #[derive(Args, Debug, Clone)]
@@ -239,7 +246,7 @@ async fn run_daemon() -> i32 {
         commands::die(&format!("configuration problem: {}", problems.join("; ")));
     }
     logger::set_log_file(util::log_dir().join("tunnel.log"));
-    let result = if cfg.role == "iran" {
+    let result: Result<(), Box<dyn std::error::Error + Send + Sync>> = if cfg.role == "iran" {
         entry::run_entry(cfg).await
     } else {
         relay::run_relay(cfg).await

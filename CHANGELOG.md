@@ -2,17 +2,23 @@
 
 ## v1.0.0
 
-First release of Tunnel, written from scratch in Rust with Tokio as one static-style binary.
+First release of Tunnel, written from scratch in Rust with Tokio as one binary.
 
 ### Features
 
 * Reverse tunnel between an Iran entry server and a foreign panel server over IPv6.
 * TCP and UDP inbounds, `tcp` / `udp` / `both` protocols, TCP and UDP on the same public port.
-* Unlimited number of inbounds (up to 5000 tunnels per server), per-connection data path for maximum speed and many connections.
-* Pairing code (`tunnel://...`) with shared token authentication for control and data connections.
-* Interactive menu after install: status, new/edit/delete/list tunnel, start/stop/restart, logs, settings, pairing code, network tuning, config view, update, uninstall.
-* Network tuning: BBR + fq, sysctl profile, IPv6 path MTU probing (1280-1500) with a systemd timer.
-* Local admin API on 127.0.0.1 (`tunnel status --json`).
+* Unlimited number of inbounds (up to 5000 tunnels per server).
+* **Multiplexed transport (protocol v2)**: one IPv6 TCP connection carries every TCP stream and every UDP session; no connection per service or per user connection.
+* **UDP datagram model**: one frame per datagram, session management with 120 s idle timeout (max 100 000 sessions per inbound).
+* **Backpressure**: 1 MiB byte window per stream/session in each direction and bounded queues; no unbounded RAM growth under load.
+* **Automatic reconnect** with a 6 s grace period: UDP sessions stay bound to the same panel socket across a short network break and are resumed on the new connection.
+* **MTU and packet size**: IPv6 path MTU probing (1280-1500), interface MTU setting, `udp_packet_size` cap, no fragmentation of tunnel frames.
+* Pairing code (`tunnel://...`) with shared token authentication, constant-time compare.
+* **BBRv3 aware tuning**: detects genuine Google BBRv3 (`tcp_bbr` module version 3 or `bbr3` module), never reports BBRv1 as BBRv3, warns when only BBRv1 is available, backs up old settings and supports `tunnel tune --rollback`; `tunnel tune --verify` checks live sockets with `ss`.
+* Installer checks prerequisites first and installs missing tools with the server package manager (`apt`/`dnf`/`yum`/`apk`/`zypper`/`pacman`), checks IPv6, verifies the release checksum, shows the BBR check.
+* Interactive menu after install: status, new/edit/delete/list tunnel, start/stop/restart, logs, settings, pairing code, network tuning (now/verify/rollback/show/on/off/interval/bbr/mtu), config view, update, uninstall.
+* Local admin API on 127.0.0.1 (`tunnel status --json`) with stream, UDP flow and UDP session counts.
 * systemd service with `LimitNOFILE=1048576`, logs to `/var/log/tunnel/tunnel.log`.
-* Installer for Linux amd64 and arm64 with checksum verification, English docs and Persian translation.
+* English docs, Persian translation and a Persian BBRv3 report (`docs/BBRv3.md`).
 * GitHub Actions: `Deploy Smoke Tests` (unit tests, installer check, IPv6 smoke test with 100 parallel connections) and `Release` (x86_64 + aarch64 assets and checksums).

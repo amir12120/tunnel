@@ -81,6 +81,10 @@ jobs:
           grep -q 'public_addr = "2001:db8::1"' /etc/tunnel/config.toml
           tunnel --version
           tunnel --help
+          tunnel tune --verify | tee /tmp/bbr.txt
+          grep -q '^kernel:' /tmp/bbr.txt
+          grep -q '^result:' /tmp/bbr.txt
+          grep -q '^live TCP sockets' /tmp/bbr.txt
       - name: Check the commands (pair, new, list, setting, status)
         run: |
           set -euo pipefail

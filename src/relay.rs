@@ -1,26 +1,38 @@
 //! Relay client (foreign panel server):
 //!
-//! * dials the Iran server on its IPv6 address (control connection),
-//! * registers every proxy (one per tunnel and protocol),
-//! * for every Open message dials the local panel port and a data connection
-//!   to the Iran server, then copies bytes (TCP) or datagrams (UDP).
+//! * dials the Iran server on its IPv6 address (one multiplexed connection),
+//! * registers every proxy (one per tunnel and protocol) and sends
+//!   REGISTER_END with the full list,
+//! * for every OPEN frame dials the local panel port and bridges that stream
+//!   (TCP) or keeps a UDP session with the panel for that stream id,
+//! * reconnects automatically; UDP sessions stay alive for a short grace
+//!   period so a quick reconnect keeps them.
 
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use tokio::io::AsyncBufReadExt;
 use tokio::net::{TcpStream, UdpSocket};
 use tokio::sync::mpsc;
-use tokio::task::JoinSet;
+use tokio::time::timeout;
 
 use crate::config::{Config, ProxyDef};
 use crate::logger;
-use crate::protocol::{self, Control, DataHello};
+use crate::mux::{self, kind, Frame, MuxSession, StreamEvent};
+use crate::protocol::{self, Control, OpenMeta, RegisterMeta, RegisteredReply, PROTOCOL_VERSION};
 
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
+
+/// UDP sessions stay bound to the panel this long after the connection drops.
+const DISCONNECT_GRACE: Duration = Duration::from_secs(6);
+const UDP_IDLE: Duration = Duration::from_secs(120);
+const RECONNECT_DELAY: Duration = Duration::from_millis(1000);
+
+struct RelayUdp {
+    events_tx: mpsc::Sender<StreamEvent>,
+}
 
 pub struct RelayShared {
     pub version: String,
@@ -28,6 +40,9 @@ pub struct RelayShared {
     connected: AtomicBool,
     proxies: Vec<ProxyDef>,
     counters: Mutex<HashMap<String, (u64, u64)>>,
+    session_seq: AtomicU64,
+    current: Mutex<Option<Arc<MuxSession>>>,
+    udp: Mutex<HashMap<u32, RelayUdp>>,
 }
 
 impl RelayShared {
@@ -38,7 +53,18 @@ impl RelayShared {
             connected: AtomicBool::new(false),
             proxies: cfg.expected_proxies(),
             counters: Mutex::new(HashMap::new()),
+            session_seq: AtomicU64::new(0),
+            current: Mutex::new(None),
+            udp: Mutex::new(HashMap::new()),
         })
+    }
+
+    fn current_session(&self) -> Option<Arc<MuxSession>> {
+        self.current.lock().unwrap().clone()
+    }
+
+    fn next_session_id(&self) -> u64 {
+        self.session_seq.fetch_add(1, Ordering::SeqCst) + 1
     }
 
     fn bump(&self, name: &str, start: bool) {
@@ -60,6 +86,7 @@ impl RelayShared {
             "version": self.version,
             "connected": connected,
             "entry": self.entry,
+            "udp_sessions": self.udp.lock().unwrap().len(),
             "proxies": self.proxies.iter().map(|p| {
                 let (active, total) = counters.get(&p.name).copied().unwrap_or((0, 0));
                 serde_json::json!({
@@ -98,217 +125,349 @@ pub async fn run_relay(cfg: Config) -> Result<(), BoxError> {
 
     loop {
         match session(&cfg, entry, &shared).await {
-            Ok(()) => logger::warn("relay: control connection closed; reconnecting"),
+            Ok(()) => logger::warn("relay: tunnel connection closed; reconnecting"),
             Err(e) => logger::warn(&format!(
-                "relay: control connection failed: {}; reconnecting",
+                "relay: tunnel connection failed: {}; reconnecting",
                 e
             )),
         }
-        shared.connected.store(false, Ordering::SeqCst);
-        tokio::time::sleep(Duration::from_millis(1500)).await;
+        tokio::time::sleep(RECONNECT_DELAY).await;
     }
 }
 
 async fn session(cfg: &Config, entry: SocketAddr, shared: &Arc<RelayShared>) -> Result<(), BoxError> {
-    let stream = tokio::time::timeout(Duration::from_secs(10), TcpStream::connect(entry)).await??;
+    let mut stream = timeout(Duration::from_secs(10), TcpStream::connect(entry))
+        .await
+        .map_err(|_| "connect timeout")??;
     let _ = stream.set_nodelay(true);
-    let (read_half, mut write_half) = stream.into_split();
     protocol::write_json_line(
-        &mut write_half,
+        &mut stream,
         &Control::Hello {
             token: cfg.token.clone(),
             role: "relay".into(),
             version: shared.version.clone(),
+            proto: PROTOCOL_VERSION,
         },
     )
     .await?;
 
-    let mut reader = protocol::buffered(read_half);
-    let mut first_line = String::new();
-    let n = tokio::time::timeout(Duration::from_secs(10), reader.read_line(&mut first_line)).await??;
-    if n == 0 {
-        return Err("entry closed the connection".into());
-    }
-    match serde_json::from_str::<Control>(first_line.trim()) {
-        Ok(Control::Welcome { .. }) => {}
-        Ok(Control::Error { error }) => return Err(format!("entry refused: {}", error).into()),
+    let first = timeout(
+        Duration::from_secs(10),
+        protocol::read_line_raw(&mut stream, protocol::MAX_LINE),
+    )
+    .await
+    .map_err(|_| "handshake timeout")??
+    .ok_or("entry closed the connection")?;
+    match serde_json::from_str::<Control>(&first)? {
+        Control::Welcome { proto, features, .. } => {
+            if proto != PROTOCOL_VERSION || !features.iter().any(|f| f == "mux-v2") {
+                return Err(format!(
+                    "entry server uses protocol v{} (features: {}); it needs an update to protocol v{}",
+                    proto,
+                    features.join(", "),
+                    PROTOCOL_VERSION
+                )
+                .into());
+            }
+        }
+        Control::Error { error } => return Err(format!("entry refused: {}", error).into()),
         _ => return Err("unexpected answer from the entry server".into()),
     }
 
-    let (tx, mut rx) = mpsc::channel::<Control>(1024);
-    let writer = tokio::spawn(async move {
-        let mut ticker = tokio::time::interval(protocol::HEARTBEAT);
-        ticker.tick().await;
-        loop {
-            let message = tokio::select! {
-                received = rx.recv() => match received {
-                    Some(message) => message,
-                    None => break,
-                },
-                _ = ticker.tick() => Control::Keepalive,
-            };
-            if protocol::write_json_line(&mut write_half, &message).await.is_err() {
-                break;
-            }
-        }
-    });
+    let (read_half, write_half) = stream.into_split();
+    let (sender, writer_task) = mux::spawn_writer(write_half);
+    let mut reader = mux::buffered(read_half);
+    let session = MuxSession::new(shared.next_session_id(), sender.clone());
 
+    *shared.current.lock().unwrap() = Some(session.clone());
     shared.connected.store(true, Ordering::SeqCst);
-    logger::info(&format!("relay: connected to entry {}", shared.entry));
+    logger::info(&format!(
+        "relay: connected to entry {} (multiplexed, protocol v{})",
+        shared.entry, PROTOCOL_VERSION
+    ));
+
     for proxy in &shared.proxies {
-        tx.send(Control::Register {
+        let meta = RegisterMeta {
             name: proxy.name.clone(),
             proto: proxy.proto.to_string(),
-            remote_port: proxy.remote_port,
             local_port: proxy.local_port,
-        })
-        .await?;
+            remote_port: proxy.remote_port,
+        };
+        let payload = serde_json::to_vec(&meta).unwrap_or_default();
+        if !session.sender.send(Frame::control(kind::REGISTER, payload)).await {
+            break;
+        }
     }
+    let _ = session.sender.send(Frame::control(kind::REGISTER_END, Vec::new())).await;
 
-    let mut tasks: JoinSet<()> = JoinSet::new();
     let result: Result<(), BoxError> = async {
         loop {
-            let mut line = String::new();
-            let read = tokio::time::timeout(
-                protocol::HEARTBEAT_TIMEOUT,
-                reader.read_line(&mut line),
-            )
-            .await;
-            let n = match read {
-                Ok(Ok(n)) => n,
+            let next = timeout(mux::HEARTBEAT_TIMEOUT, mux::read_frame(&mut reader)).await;
+            let frame = match next {
+                Ok(Ok(Some(frame))) => frame,
+                Ok(Ok(None)) => break,
                 Ok(Err(e)) => return Err(e.into()),
-                Err(_) => return Err("control connection timed out".into()),
+                Err(_) => return Err("tunnel connection timed out".into()),
             };
-            if n == 0 {
-                break;
-            }
-            if n > protocol::MAX_LINE {
-                return Err("control line too long".into());
-            }
-            let text = line.trim();
-            if text.is_empty() {
-                continue;
-            }
-            match serde_json::from_str::<Control>(text) {
-                Ok(Control::Open {
-                    id,
-                    proxy,
-                    kind,
-                    local_port,
-                    ..
-                }) => {
-                    let tx = tx.clone();
-                    let shared = shared.clone();
-                    let token = cfg.token.clone();
-                    tasks.spawn(async move {
-                        handle_open(entry, token, id, proxy, kind, local_port, tx, shared).await;
-                    });
+            match frame.kind {
+                kind::PING => {
+                    session.sender.try_send(Frame::pong());
                 }
-                Ok(Control::Registered { name, ok }) => {
-                    if ok {
-                        logger::info(&format!("relay: proxy {} is registered", name));
-                    } else {
-                        logger::warn(&format!("relay: entry could not open the public port for {}", name));
+                kind::OPEN => {
+                    let meta: OpenMeta = match serde_json::from_slice(&frame.payload) {
+                        Ok(value) => value,
+                        Err(_) => {
+                            session.sender.try_send(Frame::reset(frame.stream));
+                            continue;
+                        }
+                    };
+                    open_stream(session.clone(), shared.clone(), frame.stream, meta);
+                }
+                kind::DATA => {
+                    let delivered = match session.ctx(frame.stream) {
+                        Some(ctx) => ctx
+                            .events_tx
+                            .send(StreamEvent::Data(frame.payload))
+                            .await
+                            .is_ok(),
+                        None => false,
+                    };
+                    if !delivered {
+                        session.sender.try_send(Frame::reset(frame.stream));
                     }
                 }
-                Ok(_) => {}
-                Err(_) => {}
+                kind::WINDOW => {
+                    if let (Some(ctx), Some(bytes)) =
+                        (session.ctx(frame.stream), frame.window_bytes())
+                    {
+                        ctx.window.add(bytes);
+                    }
+                }
+                kind::FIN => {
+                    if let Some(ctx) = session.ctx(frame.stream) {
+                        let _ = ctx.events_tx.send(StreamEvent::Fin).await;
+                    }
+                }
+                kind::RESET => {
+                    if let Some(ctx) = session.ctx(frame.stream) {
+                        let _ = ctx.events_tx.send(StreamEvent::Reset).await;
+                        session.remove(frame.stream);
+                    }
+                }
+                kind::REGISTERED => {
+                    if let Ok(reply) = serde_json::from_slice::<RegisteredReply>(&frame.payload) {
+                        if reply.ok {
+                            logger::info(&format!("relay: proxy {} is registered", reply.name));
+                        } else {
+                            logger::warn(&format!(
+                                "relay: entry could not open the public port for {}",
+                                reply.name
+                            ));
+                        }
+                    }
+                }
+                _ => {}
             }
         }
         Ok(())
     }
     .await;
 
+    {
+        let mut current = shared.current.lock().unwrap();
+        if current.as_ref().map(|s| s.id) == Some(session.id) {
+            *current = None;
+        }
+    }
     shared.connected.store(false, Ordering::SeqCst);
-    tasks.abort_all();
-    writer.abort();
+    session.close();
+    writer_task.abort();
+
+    let shared_grace = shared.clone();
+    let dead_id = session.id;
+    tokio::spawn(async move {
+        tokio::time::sleep(DISCONNECT_GRACE).await;
+        let still_gone = {
+            let current = shared_grace.current.lock().unwrap();
+            match current.as_ref() {
+                None => true,
+                Some(active) => active.id == dead_id,
+            }
+        };
+        if still_gone && shared_grace.current_session().is_none() {
+            let count = {
+                let mut map = shared_grace.udp.lock().unwrap();
+                let count = map.len();
+                map.clear();
+                count
+            };
+            if count > 0 {
+                logger::info(&format!(
+                    "relay: {} UDP session(s) closed after the grace period",
+                    count
+                ));
+            }
+        }
+    });
+
     result
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn handle_open(
-    entry: SocketAddr,
-    token: String,
-    id: u64,
-    proxy: String,
-    kind: String,
-    local_port: u16,
-    tx: mpsc::Sender<Control>,
-    shared: Arc<RelayShared>,
-) {
-    shared.bump(&proxy, true);
-    let result = match kind.as_str() {
-        "tcp" => tcp_open(entry, &token, id, local_port).await,
-        "udp" => udp_open(entry, &token, id, local_port).await,
-        other => Err(format!("unknown kind {}", other)),
-    };
-    shared.bump(&proxy, false);
-    if let Err(e) = result {
-        let _ = tx.send(Control::OpenFailed { id, error: e }).await;
+/// Handle one OPEN frame. Runs synchronously inside the reader loop, so the
+/// stream table is ready before the next DATA frame is read.
+fn open_stream(session: Arc<MuxSession>, shared: Arc<RelayShared>, id: u32, meta: OpenMeta) {
+    let existing_udp = shared.udp.lock().unwrap().get(&id).map(|u| u.events_tx.clone());
+    match meta.kind.as_str() {
+        "tcp" => {
+            let (events_tx, events_rx) = mpsc::channel::<StreamEvent>(mux::EVENT_QUEUE);
+            session.bind(id, events_tx);
+            tokio::spawn(relay_tcp_task(session, shared, id, meta, events_rx));
+        }
+        "udp" => {
+            if let Some(tx) = existing_udp {
+                // Resume of a UDP session kept across a short reconnect.
+                session.bind(id, tx);
+                return;
+            }
+            let (events_tx, events_rx) = mpsc::channel::<StreamEvent>(mux::EVENT_QUEUE);
+            shared
+                .udp
+                .lock()
+                .unwrap()
+                .insert(id, RelayUdp { events_tx: events_tx.clone() });
+            session.bind(id, events_tx);
+            tokio::spawn(relay_udp_task(
+                shared,
+                id,
+                meta.proxy.clone(),
+                meta.local_port,
+                events_rx,
+            ));
+        }
+        other => {
+            logger::warn(&format!("relay: OPEN with unknown kind {}", other));
+            session.sender.try_send(Frame::reset(id));
+        }
     }
 }
 
-async fn dial_data(entry: SocketAddr, token: &str, id: u64) -> Result<TcpStream, String> {
-    let mut stream = tokio::time::timeout(Duration::from_secs(10), TcpStream::connect(entry))
-        .await
-        .map_err(|_| "data connect timeout".to_string())?
-        .map_err(|e| e.to_string())?;
-    let _ = stream.set_nodelay(true);
-    protocol::write_json_line(
-        &mut stream,
-        &DataHello {
-            kind: "data".into(),
-            token: token.to_string(),
-            id,
-        },
-    )
-    .await
-    .map_err(|e| e.to_string())?;
-    Ok(stream)
-}
-
-async fn tcp_open(entry: SocketAddr, token: &str, id: u64, local_port: u16) -> Result<(), String> {
-    let mut panel = tokio::time::timeout(
+async fn relay_tcp_task(
+    session: Arc<MuxSession>,
+    shared: Arc<RelayShared>,
+    id: u32,
+    meta: OpenMeta,
+    events_rx: mpsc::Receiver<StreamEvent>,
+) {
+    shared.bump(&meta.proxy, true);
+    let panel = timeout(
         Duration::from_secs(5),
-        TcpStream::connect(("127.0.0.1", local_port)),
+        TcpStream::connect(("127.0.0.1", meta.local_port)),
     )
-    .await
-    .map_err(|_| "panel connect timeout".to_string())?
-    .map_err(|e| format!("panel connect failed: {}", e))?;
-    let _ = panel.set_nodelay(true);
-    let mut data = dial_data(entry, token, id).await?;
-    let _ = tokio::io::copy_bidirectional_with_sizes(&mut panel, &mut data, 64 * 1024, 64 * 1024)
-        .await;
-    Ok(())
+    .await;
+    let panel = match panel {
+        Ok(Ok(stream)) => stream,
+        Ok(Err(e)) => {
+            logger::warn(&format!(
+                "relay: panel port {} for {} failed: {}",
+                meta.local_port, meta.proxy, e
+            ));
+            session.sender.try_send(Frame::reset(id));
+            session.remove(id);
+            shared.bump(&meta.proxy, false);
+            return;
+        }
+        Err(_) => {
+            logger::warn(&format!(
+                "relay: panel port {} for {} timed out",
+                meta.local_port, meta.proxy
+            ));
+            session.sender.try_send(Frame::reset(id));
+            session.remove(id);
+            shared.bump(&meta.proxy, false);
+            return;
+        }
+    };
+    mux::bridge_tcp(panel, session.clone(), id, events_rx).await;
+    session.remove(id);
+    shared.bump(&meta.proxy, false);
 }
 
-async fn udp_open(entry: SocketAddr, token: &str, id: u64, local_port: u16) -> Result<(), String> {
-    let socket = UdpSocket::bind(("127.0.0.1", 0))
-        .await
-        .map_err(|e| e.to_string())?;
-    socket
-        .connect(("127.0.0.1", local_port))
-        .await
-        .map_err(|e| e.to_string())?;
-    let data = dial_data(entry, token, id).await?;
-    let (read_half, mut write_half) = data.into_split();
-    let mut reader = protocol::buffered(read_half);
+/// One UDP session with the panel. The socket stays open across a short
+/// reconnect; the entry server re-attaches the stream id to the new session.
+async fn relay_udp_task(
+    shared: Arc<RelayShared>,
+    id: u32,
+    proxy: String,
+    local_port: u16,
+    mut events: mpsc::Receiver<StreamEvent>,
+) {
+    shared.bump(&proxy, true);
+    let socket = match UdpSocket::bind(("127.0.0.1", 0)).await {
+        Ok(socket) => socket,
+        Err(e) => {
+            logger::warn(&format!("relay: udp socket for {} failed: {}", proxy, e));
+            if let Some(session) = shared.current_session() {
+                session.sender.try_send(Frame::reset(id));
+                session.remove(id);
+            }
+            shared.udp.lock().unwrap().remove(&id);
+            shared.bump(&proxy, false);
+            return;
+        }
+    };
+    if let Err(e) = socket.connect(("127.0.0.1", local_port)).await {
+        logger::warn(&format!(
+            "relay: panel udp port {} for {} failed: {}",
+            local_port, proxy, e
+        ));
+        if let Some(session) = shared.current_session() {
+            session.sender.try_send(Frame::reset(id));
+            session.remove(id);
+        }
+        shared.udp.lock().unwrap().remove(&id);
+        shared.bump(&proxy, false);
+        return;
+    }
     let mut buf = vec![0u8; 65535];
+    let mut deadline = tokio::time::Instant::now() + UDP_IDLE;
     loop {
         tokio::select! {
-            frame = protocol::read_frame(&mut reader) => {
-                match frame.map_err(|e| e.to_string())? {
-                    Some(datagram) => {
-                        socket.send(&datagram).await.map_err(|e| e.to_string())?;
+            _ = tokio::time::sleep_until(deadline) => break,
+            event = events.recv() => {
+                match event {
+                    Some(StreamEvent::Data(datagram)) => {
+                        deadline = tokio::time::Instant::now() + UDP_IDLE;
+                        let len = datagram.len();
+                        if socket.send(&datagram).await.is_ok() {
+                            if let Some(session) = shared.current_session() {
+                                session.credit(id, len).await;
+                            }
+                        }
                     }
-                    None => break,
+                    Some(StreamEvent::Fin) | Some(StreamEvent::Reset) | None => break,
                 }
             }
-            got = socket.recv(&mut buf) => {
-                let n = got.map_err(|e| e.to_string())?;
-                protocol::write_frame(&mut write_half, &buf[..n]).await.map_err(|e| e.to_string())?;
+            received = socket.recv(&mut buf) => {
+                match received {
+                    Ok(n) => {
+                        deadline = tokio::time::Instant::now() + UDP_IDLE;
+                        if let Some(session) = shared.current_session() {
+                            let datagram = buf[..n].to_vec();
+                            let _ = session.send_data(id, datagram).await;
+                        }
+                    }
+                    Err(_) => {
+                        // ICMP error from the panel side; keep the session.
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                }
             }
         }
     }
-    Ok(())
+    if let Some(session) = shared.current_session() {
+        session.sender.try_send(Frame::reset(id));
+        session.remove(id);
+    }
+    shared.udp.lock().unwrap().remove(&id);
+    shared.bump(&proxy, false);
 }

@@ -591,6 +591,183 @@ fn interactive_setup_asks_questions() {
     assert!(cfg.contains("public_addr = \"2001:db8::77\""), "{}", cfg);
 }
 
+/// A small TCP proxy between the relay and the entry server. The test can cut
+/// its connections to simulate a short network outage.
+struct LinkProxy {
+    addr: SocketAddr,
+    paused: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    streams: std::sync::Arc<std::sync::Mutex<Vec<TcpStream>>>,
+}
+
+impl LinkProxy {
+    fn start(target: SocketAddr) -> LinkProxy {
+        let listener = TcpListener::bind((Ipv6Addr::LOCALHOST, 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let paused = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let streams: std::sync::Arc<std::sync::Mutex<Vec<TcpStream>>> =
+            std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let paused2 = paused.clone();
+        let streams2 = streams.clone();
+        std::thread::spawn(move || {
+            for client in listener.incoming().flatten() {
+                if paused2.load(std::sync::atomic::Ordering::SeqCst) {
+                    drop(client);
+                    continue;
+                }
+                let Ok(upstream) = TcpStream::connect_timeout(&target, Duration::from_secs(2)) else {
+                    drop(client);
+                    continue;
+                };
+                if let (Ok(a), Ok(b)) = (client.try_clone(), upstream.try_clone()) {
+                    let mut list = streams2.lock().unwrap();
+                    list.push(a);
+                    list.push(b);
+                }
+                let (c_read, u_write) = (client.try_clone().unwrap(), upstream.try_clone().unwrap());
+                let (u_read, c_write) = (upstream, client);
+                std::thread::spawn(move || pipe(c_read, u_write));
+                std::thread::spawn(move || pipe(u_read, c_write));
+            }
+        });
+        LinkProxy { addr, paused, streams }
+    }
+
+    fn cut(&self) {
+        self.paused.store(true, std::sync::atomic::Ordering::SeqCst);
+        let mut list = self.streams.lock().unwrap();
+        for stream in list.drain(..) {
+            let _ = stream.shutdown(std::net::Shutdown::Both);
+        }
+    }
+
+    fn restore(&self) {
+        self.paused.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+fn pipe(mut from: TcpStream, mut to: TcpStream) {
+    let mut buf = [0u8; 16384];
+    loop {
+        match from.read(&mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                if to.write_all(&buf[..n]).is_err() {
+                    break;
+                }
+            }
+        }
+    }
+    let _ = to.shutdown(std::net::Shutdown::Both);
+}
+
+fn config_value(text: &str, key: &str) -> String {
+    for line in text.lines() {
+        let line = line.trim();
+        if let Some(rest) = line.strip_prefix(key) {
+            if let Some(value) = rest.trim_start().strip_prefix('=') {
+                return value.trim().trim_matches('"').to_string();
+            }
+        }
+    }
+    String::new()
+}
+
+#[test]
+fn relay_reconnects_and_keeps_udp_session() {
+    if TcpListener::bind((Ipv6Addr::LOCALHOST, 0)).is_err() {
+        eprintln!("IPv6 loopback is not available; skipping e2e test");
+        return;
+    }
+    let root = temp_dir("reconnect");
+    let iran = root.join("iran");
+    let foreign = root.join("foreign");
+    let entry_port = free_port_v6();
+    let api_iran = free_port_v4();
+    let api_foreign = free_port_v4();
+    let panel_echo = free_tcp_udp_port();
+    let _panel = spawn_panel(free_port_v4(), panel_echo);
+    std::thread::sleep(Duration::from_millis(200));
+
+    let entry_port_text = entry_port.to_string();
+    let api_iran_text = api_iran.to_string();
+    run_ok(
+        &iran,
+        &[
+            "setup", "--role", "iran", "--public-addr", "::1", "--tunnel-port", &entry_port_text,
+            "--api-port", &api_iran_text, "--no-service",
+        ],
+    );
+    let iran_cfg = std::fs::read_to_string(iran.join("etc").join("config.toml")).unwrap();
+    let token = config_value(&iran_cfg, "token");
+    assert!(!token.is_empty(), "{}", iran_cfg);
+
+    // The relay talks to the entry server through a cuttable proxy.
+    let target: SocketAddr = format!("[::1]:{}", entry_port).parse().unwrap();
+    let proxy = LinkProxy::start(target);
+    let proxy_port = proxy.addr.port().to_string();
+    let api_foreign_text = api_foreign.to_string();
+    run_ok(
+        &foreign,
+        &[
+            "setup", "--role", "foreign", "--server", "::1", "--port", &proxy_port,
+            "--token", &token, "--api-port", &api_foreign_text, "--no-service",
+        ],
+    );
+    let echo_text = panel_echo.to_string();
+    let public_dual = free_port_v6();
+    let public_text = public_dual.to_string();
+    run_ok(
+        &foreign,
+        &["new", "--name", "dual", "--local", &echo_text, "--remote", &public_text, "--proto", "both"],
+    );
+
+    let mut guard = Guard(Vec::new());
+    guard.0.push(spawn_daemon(&iran));
+    guard.0.push(spawn_daemon(&foreign));
+    wait_until("public dual port", Duration::from_secs(20), || tcp_open("::1", public_dual));
+    wait_until("udp echo", Duration::from_secs(15), || udp_echo("::1", public_dual).is_ok());
+
+    // Persistent UDP client socket: same user address before and after the cut.
+    let client = UdpSocket::bind((Ipv6Addr::LOCALHOST, 0)).unwrap();
+    client.set_read_timeout(Some(Duration::from_millis(700))).unwrap();
+    let server: SocketAddr = format!("[::1]:{}", public_dual).parse().unwrap();
+    let ping = |payload: &[u8]| -> Option<Vec<u8>> {
+        client.send_to(payload, server).ok()?;
+        let mut buf = [0u8; 2048];
+        for _ in 0..3 {
+            match client.recv_from(&mut buf) {
+                Ok((n, from)) if from == server => return Some(buf[..n].to_vec()),
+                _ => {}
+            }
+        }
+        None
+    };
+    assert_eq!(ping(b"before").unwrap(), b"UDP:before");
+
+    // Cut the link for about 1.5 s (shorter than the 6 s grace period): the
+    // relay reconnects by itself and the UDP session keeps working.
+    proxy.cut();
+    std::thread::sleep(Duration::from_millis(1500));
+    proxy.restore();
+
+    let mut after = None;
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(8) {
+        if let Some(reply) = ping(b"after") {
+            after = Some(reply);
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    assert_eq!(after.as_deref(), Some(&b"UDP:after"[..]), "UDP session did not survive the reconnect");
+    wait_until("status connected after reconnect", Duration::from_secs(10), || {
+        let status: serde_json::Value =
+            serde_json::from_str(&run_ok(&foreign, &["status", "--json"])).unwrap();
+        status["connected"] == true
+    });
+    assert_eq!(tcp_echo("::1", public_dual).unwrap(), b"TCP:ping");
+}
+
 #[test]
 fn help_and_version_work() {
     let out = Command::new(bin()).arg("--help").output().unwrap();

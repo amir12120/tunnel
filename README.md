@@ -3,25 +3,30 @@
 Reverse tunnel between an **Iran entry server** and a **foreign panel server**, carried over **IPv6**.
 TCP and UDP inbounds, many inbounds at the same time, high connection count, written in **Rust + Tokio** as one binary.
 
-Persian translation: [README.fa.md](README.fa.md)
+Persian translation: [README.fa.md](README.fa.md) · BBRv3 report (Persian): [docs/BBRv3.md](docs/BBRv3.md)
 
 ## How it works
 
 ```
 User --TCP/UDP--> Iran entry server (:public_port, IPv6 listener)
                        |
-                       | tunnel: control + data connections over IPv6/tunnel_port
+                       | ONE multiplexed TCP connection over IPv6 (:tunnel_port)
                        v
                   Foreign panel server  --> 127.0.0.1:local_port (your VPN panel inbound)
 ```
 
 * The **Iran server** (`iran`) is the entry point. Users connect to its public ports. It listens on the tunnel port (default `7000`, dual-stack `::`) and on each public port of your inbounds.
-* The **foreign server** (`foreign`) is the panel server. It dials the Iran server on its IPv6 address and keeps the tunnel open. Inbound traffic is relayed to `127.0.0.1:<panel port>` on the foreign server.
+* The **foreign server** (`foreign`) is the panel server. It dials the Iran server on its IPv6 address and keeps the tunnel open.
 * One **tunnel** is one panel inbound: a name, a panel port, a public port on Iran and a protocol (`tcp`, `udp` or `both`).
   A tunnel with `proto = "both"` opens the **same public port for TCP and UDP at the same time**.
-* No limit on the number of inbounds (up to 5000 per server). Each inbound can be `tcp`, `udp` or `both`; a port can be reused across protocols.
-* Maximum speed: the data path is a direct byte copy on a dedicated TCP connection per user connection (64 KB buffers, `TCP_NODELAY`, no protocol muxing, no TLS wrapper). Each user connection costs one data connection and does not block other connections.
-* Security: every control and data connection is authenticated with the shared token from the pairing code (constant-time compare). The admin API listens on `127.0.0.1` only.
+* No limit on the number of inbounds (up to 5000 per server). A port can be reused across protocols.
+* **One multiplexed connection** between the two servers carries every service: there is no separate TCP connection between the servers for each user connection or each tunnel (`src/mux.rs`).
+* **TCP**: each user connection is a stream in that multiplexed connection; data is copied in 16 KB frames, `TCP_NODELAY`, no TLS wrapper.
+* **UDP**: real datagram model. Each datagram keeps its boundary (one frame per datagram, never a byte stream). Each user address gets a session with a 120 s idle timeout (max 100 000 sessions per UDP inbound).
+* **Backpressure**: every stream and UDP session has a 1 MiB byte window per direction. A sender waits when its window is used up; queues are bounded (128 frames to the writer, 256 events per stream). Slow sockets push back on senders, so RAM does not grow without limit under load.
+* **Reconnect**: the relay reconnects by itself after a drop. Public ports and UDP sessions stay alive for a 6 s grace period; when both processes are still running (for example a short network break), UDP sessions are re-attached to the new connection with the same panel socket. TCP connections of users break on a connection drop and reconnect from the client.
+* **MTU and packet size**: the tunnel runs over TCP, so the kernel segments frames to the path MTU (no IP fragmentation of tunnel frames). UDP datagrams are never fragmented by the tunnel itself; `udp_packet_size` (default 1500) is the largest UDP payload the Iran server forwards, larger datagrams are dropped. `tunnel tune` probes the IPv6 path MTU (1280-1500) and sets the interface MTU.
+* Security: every connection is authenticated with the shared token from the pairing code (constant-time compare). The admin API listens on `127.0.0.1` only.
 
 ## Install
 
@@ -31,8 +36,9 @@ On each Linux server (amd64 or arm64), as root:
 sudo bash <(curl -fsSL https://raw.githubusercontent.com/amir12120/tunnel/main/install.sh)
 ```
 
-The installer downloads the release binary, installs it, configures the server and opens the menu.
-It works from `sudo` with a terminal. If stdin is a pipe, the questions use `/dev/tty`.
+The installer first checks the system and prerequisites. If a required tool is missing (`curl`, `tar`, `gzip`, `sha256sum`, `awk`, `sed`, `grep`, `ip`, `ping`, `sysctl`, `modprobe`, `ss`), it installs it with the server's package manager (`apt`, `dnf`, `yum`, `apk`, `zypper` or `pacman`) before anything else. It also checks IPv6 and stops with a clear message when IPv6 is disabled.
+Then it downloads the release binary, verifies its checksum, installs it, shows the BBR/BBRv3 check, configures the server and opens the menu.
+If stdin is a pipe, the questions use `/dev/tty`.
 
 ### Iran entry server
 
@@ -60,7 +66,7 @@ or later: `sudo tunnel connect 'tunnel://...'`.
 | `/opt/tunnel/bin/tunnel` | the Rust binary |
 | `/usr/local/bin/tunnel` | command wrapper (`sudo tunnel ...`) |
 | `/etc/tunnel/config.toml` | configuration (root only, mode 0700 directory) |
-| `/var/lib/tunnel/` | state files (tuning report, MTU) |
+| `/var/lib/tunnel/` | state files (tuning report, MTU, tuning backups) |
 | `/var/log/tunnel/tunnel.log` | service log |
 | `/etc/systemd/system/tunnel.service` | the service (`tunnel run`), `LimitNOFILE=1048576`, restart always |
 | `/etc/systemd/system/tunnel-tune.service` + `tunnel-tune.timer` | network tuning at boot and every 60 minutes |
@@ -82,7 +88,7 @@ The menu is shown after install and again with `sudo tunnel`.
 | 9 | Logs |
 | 10 | Edit settings |
 | 11 | Show pairing code (Iran) / Connect with pairing code (foreign) |
-| 12 | Network tuning |
+| 12 | Network tuning (BBR, sysctl, MTU; action: now / verify / rollback / show / on / off / interval / bbr / mtu) |
 | 13 | Show config file |
 | 14 | Update from GitHub |
 | 15 | Uninstall Tunnel |
@@ -103,8 +109,8 @@ tunnel list    [--json]
 tunnel status  [--json]
 tunnel start | stop | restart | enable | disable
 tunnel logs    [-n LINES] [-f]
-tunnel tune    [--now | --apply | --show] [--enable | --disable] [--interval MIN]
-               [--bbr on|off] [--mtu-auto on|off] [--probe-target HOST] [--quiet]
+tunnel tune    [--now | --apply | --show | --verify | --rollback] [--enable | --disable]
+               [--interval MIN] [--bbr on|off] [--mtu-auto on|off] [--probe-target HOST] [--quiet]
 tunnel setting [--tunnel-port N] [--token T] [--public-addr IPv6] [--server IPv6]
                [--api-port N] [--udp-packet-size N]
 tunnel update  [--force]
@@ -121,6 +127,7 @@ sudo tunnel new --name vless-443 --local 443 --remote 443 --proto both
 sudo tunnel new --name hysteria --local 8443 --proto udp
 sudo tunnel status
 sudo tunnel status --json
+sudo tunnel tune --verify
 ```
 
 `new`, `edit` and `delete` save the config and restart the service when it is installed.
@@ -132,25 +139,29 @@ sudo ufw allow 443/tcp && sudo ufw allow 443/udp
 # or: sudo firewall-cmd --permanent --add-port=443/tcp --add-port=443/udp && sudo firewall-cmd --reload
 ```
 
-## Protocol (v1)
+## Protocol (v2, multiplexed)
 
-* Transport: TCP over IPv6 between the two servers; one shared listener on the Iran side (`bind_addr:tunnel_port`).
-* Control connection: newline-delimited JSON messages, token check with `hello`, keepalive every 10 s, connection closed after 35 s of silence.
-  Messages: `hello`, `welcome`, `register` (proxy name, protocol, panel port, public port), `registered`, `open` (user connection, request id), `open_failed`, `keepalive`.
-* Data connection: the relay opens a second TCP connection to the Iran server for each user connection, sends `data` hello (`id`, token, proxy) and then relays bytes.
-  The Iran server pairs it with the waiting `open` and copies bytes in both directions.
-* TCP: raw byte stream, 64 KB buffers in each direction.
-* UDP: the public UDP socket is held by the Iran server. Each user address gets a flow; datagrams are sent over the data connection as frames (`u16` length + payload, max 65535 bytes), idle flows expire after 120 s, up to 100 000 flows.
+* Transport: one TCP connection over IPv6 from the relay to the Iran server (`bind_addr:tunnel_port`).
+* Handshake: newline of JSON (`hello` with token, version and protocol 2 → `welcome` with version, protocol 2, `udp_packet_size` and features `mux-v2`, `udp-datagram`, `reconnect`). A server with the old protocol gets a clear error.
+* After the handshake, binary frames: `[kind: u8][stream: u32][len: u32][payload]`.
+  * Session frames (stream 0): `REGISTER` (JSON `{name, proto, local_port, remote_port}`), `REGISTERED` (JSON `{name, ok}`), `REGISTER_END` (the relay sent its complete list; the entry closes removed inbounds), `PING` / `PONG` every 10 s (connection closed after 35 s of silence).
+  * Stream frames: `OPEN` (JSON `{kind, proxy, local_port, remote_port, resume}`), `DATA` (TCP chunks up to 16 KB, or one UDP datagram up to 65535 bytes), `WINDOW` (u32 byte credit), `FIN` (half close), `RESET` (abort). Stream ids are allocated by the entry server.
+* Flow control: each stream/session starts with 1 MiB credit in each direction; `DATA` takes bytes from the sender window, the receiver returns them with `WINDOW` after writing the local socket or sending the datagram.
+* Grace period: when the connection drops, the entry keeps public listeners and UDP sessions for 6 s and the relay keeps its UDP session sockets for 6 s. If the relay reconnects in time, the entry re-sends `OPEN` with `resume: true` for every UDP session and the relay re-attaches the same panel socket.
 * Pairing code: `tunnel://` + base64url(JSON) with protocol version, kind, Iran IPv6 address, tunnel port and token.
 
-## Performance
+## BBR / BBRv3
 
-* No limit on the number of inbounds (5000 tunnels max, one or two public ports each).
-* Per-connection data path; no muxing and no head-of-line blocking.
-* `TCP_NODELAY` on control and data sockets, `SO_REUSEADDR`, `LimitNOFILE=1048576` in the systemd unit.
-* Network tuning (`tunnel tune`) writes `/etc/sysctl.d/99-tunnel.conf`: BBR + fq, larger socket buffers, `somaxconn=65535`, `net.ipv6.bindv6only=0`, and MTU probing over IPv6.
-  A systemd timer re-applies it (default every 60 minutes, minimum 5) and re-probes the path MTU (1280-1500) for the IPv6 route to the probe target (default: the peer server).
-  Turn parts off with `tunnel tune --bbr off`, `tunnel tune --mtu-auto off`, `tunnel tune --disable`.
+`tunnel tune` prefers genuine Google BBRv3 when the kernel has it, and never reports BBRv1 as BBRv3:
+
+* Kernel with BBRv3 (Google `google/bbr` v3 patch set or a distro kernel that includes it): `tcp_bbr` module version `3`, or a separate `bbr3` module. The tool selects it and `tunnel tune --verify` prints `VERIFIED: genuine BBRv3 is selected`.
+* Mainline Linux (as of December 2026): only BBRv1 exists. The tool selects `bbr` (v1), records the real version in the report, and warns that BBRv3 needs a kernel with Google's BBRv3 patches. It never replaces the kernel automatically.
+* `tunnel tune --verify` checks sysctl **and live sockets** with `ss -tinH` (how many established TCP sockets really use bbr/bbr3).
+* Before any change, the old sysctl files and values (cc, qdisc, MTU) are backed up in `/var/lib/tunnel/tune-backup/`. `tunnel tune --rollback` restores them.
+* The tunnel TCP sockets (relay↔entry and entry↔panel) get the selected algorithm from the kernel; UDP has no congestion control.
+* Details, benchmark steps and limits: [docs/BBRv3.md](docs/BBRv3.md).
+
+Other tuning: `/etc/sysctl.d/99-tunnel.conf` (buffers, `somaxconn=65535`, `tcp_mtu_probing=1`, `net.ipv6.bindv6only=0`, `fq`), IPv6 path MTU probing (1280-1500) and interface MTU. The systemd timer re-applies it (default every 60 minutes, minimum 5). Turn parts off with `tunnel tune --bbr off`, `tunnel tune --mtu-auto off`, `tunnel tune --disable`.
 
 ## Configuration file (`/etc/tunnel/config.toml`)
 
@@ -163,7 +174,7 @@ public_addr = ""
 foreign_addr = "2001:db8::1"
 api_port = 0            # 0 = default (Iran 7500, foreign 7400), 127.0.0.1 only
 token = "..."
-udp_packet_size = 1500
+udp_packet_size = 1500  # largest UDP payload forwarded (64-65507), larger datagrams are dropped
 
 [[tunnels]]
 name = "vless-443"
@@ -185,7 +196,7 @@ Environment variables (used by the wrapper and tests): `TUNNEL_ETC` (`/etc/tunne
 
 ## Status API
 
-`GET http://127.0.0.1:7500/api/status` on the Iran server and `GET http://127.0.0.1:7400/api/status` on the foreign server return JSON with `version`, `role`, `service`, `api`, `connected`, `tunnels` (with `panel_up` for TCP on the foreign server) and `proxies` (`online`, `active`, `total`). `tunnel status` merges this with local checks.
+`GET http://127.0.0.1:7500/api/status` on the Iran server and `GET http://127.0.0.1:7400/api/status` on the foreign server return JSON with `version`, `role`, `service`, `api`, `connected`, `tunnels` (with `panel_up` for TCP on the foreign server) and `proxies` (`online`, `active`, `total`). The entry snapshot also has `streams` and `udp_flows`, the relay snapshot has `udp_sessions`. `tunnel status` merges this with local checks.
 
 ## Update and uninstall
 
@@ -198,7 +209,7 @@ sudo tunnel uninstall --yes # stops and removes service, timer, files and config
 
 ```bash
 cargo build --release --locked
-cargo test --locked               # unit tests + tests/e2e.rs (real binary, IPv6 loopback, TCP + UDP)
+cargo test --locked               # unit tests + tests/e2e.rs (real binary, IPv6 loopback, TCP + UDP, mux, reconnect)
 bash tests/smoke.sh               # Linux smoke test with a fake panel (used by "Deploy Smoke Tests")
 ```
 

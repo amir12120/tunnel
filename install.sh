@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
-# Tunnel installer (English). Installs the Rust binary, the `tunnel` command
-# and the systemd service, configures this server, then opens the Tunnel menu.
+# Tunnel installer (English).
+# 1) checks the system and installs missing prerequisites first,
+# 2) installs the Rust binary, the `tunnel` command and the systemd service,
+# 3) configures this server, then opens the Tunnel menu.
 set -euo pipefail
 
 REPO="${TUNNEL_REPO:-amir12120/tunnel}"
@@ -12,38 +14,101 @@ say() { printf '%s\n' "$*"; }
 die() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
 
 [ "$(id -u)" -eq 0 ] || die "Run this installer with sudo."
-command -v curl >/dev/null 2>&1 || die "curl is required. Install it and run again."
-command -v tar >/dev/null 2>&1 || die "tar is required."
 
 say "Tunnel installer - $VERSION"
-say "Step 1/4: check the CPU"
+say "Step 1/5: check the system"
 
 case "$(uname -s)-$(uname -m)" in
   Linux-x86_64 | Linux-amd64) TARGET=x86_64-unknown-linux-gnu ;;
   Linux-aarch64 | Linux-arm64) TARGET=aarch64-unknown-linux-gnu ;;
   *) die "Unsupported system: $(uname -s) $(uname -m). Linux amd64 and arm64 are supported." ;;
 esac
-say "  target: $TARGET"
+say "  system: Linux $(uname -m) (target $TARGET)"
+say "  kernel: $(uname -r 2>/dev/null || echo unknown)"
 
-say "Step 2/4: install helper tools"
-install_tools() {
-  if command -v apt-get >/dev/null 2>&1; then
-    export DEBIAN_FRONTEND=noninteractive
-    apt-get update -qq >/dev/null 2>&1 || true
-    apt-get install -y -qq curl ca-certificates tar iproute2 iputils-ping >/dev/null 2>&1 || true
-  elif command -v dnf >/dev/null 2>&1; then
-    dnf install -y -q curl ca-certificates tar iproute iputils >/dev/null 2>&1 || true
-  elif command -v yum >/dev/null 2>&1; then
-    yum install -y -q curl ca-certificates tar iproute iputils >/dev/null 2>&1 || true
-  elif command -v apk >/dev/null 2>&1; then
-    apk add --no-cache curl ca-certificates tar iproute2 iputils >/dev/null 2>&1 || true
-  else
-    say "  Unknown package manager. Install curl, tar, iproute2 and ping yourself for tuning."
-  fi
+# IPv6 must be enabled: the tunnel data path between the two servers uses IPv6.
+if [ ! -s /proc/net/if_inet6 ] && ! ip -6 addr show scope global 2>/dev/null | grep -q 'inet6'; then
+  die "IPv6 is disabled on this server. Enable IPv6 first, then run the installer again."
+fi
+say "  IPv6: enabled"
+
+if [ ! -d /run/systemd/system ] && ! command -v systemctl >/dev/null 2>&1; then
+  say "  systemd: not found (the installer continues without the boot service)"
+else
+  say "  systemd: ok"
+fi
+
+say "Step 2/5: check prerequisites and install what is missing"
+
+# command -> package name per package manager
+packages_for() {
+  case "$1" in
+    apt) echo "curl ca-certificates tar gzip coreutils iproute2 iputils-ping procps kmod" ;;
+    dnf | yum) echo "curl ca-certificates tar gzip coreutils iproute iputils procps-ng kmod" ;;
+    apk) echo "curl ca-certificates tar gzip coreutils iproute2 iputils procps kmod" ;;
+    zypper) echo "curl ca-certificates tar gzip coreutils iproute2 iputils procps kmod" ;;
+    pacman) echo "curl ca-certificates tar gzip coreutils iproute2 iputils procps-ng kmod" ;;
+    *) echo "" ;;
+  esac
 }
-install_tools
 
-say "Step 3/4: download Tunnel $VERSION ($TARGET)"
+detect_pm() {
+  for pm in apt-get dnf yum apk zypper pacman; do
+    if command -v "$pm" >/dev/null 2>&1; then
+      echo "$pm"
+      return 0
+    fi
+  done
+  echo ""
+}
+
+pm_install() {
+  local pm="$1"
+  case "$pm" in
+    apt-get)
+      export DEBIAN_FRONTEND=noninteractive
+      apt-get update -qq || true
+      # shellcheck disable=SC2086
+      apt-get install -y -qq $(packages_for apt) || true
+      ;;
+    dnf) dnf install -y -q $(packages_for dnf) || true ;;
+    yum) yum install -y -q $(packages_for yum) || true ;;
+    apk) apk add --no-cache $(packages_for apk) || true ;;
+    zypper) zypper --non-interactive install $(packages_for zypper) || true ;;
+    pacman) pacman -Sy --noconfirm $(packages_for pacman) || true ;;
+  esac
+}
+
+# Every tool below is needed by the installer, the service or `tunnel tune`.
+REQUIRED_CMDS=(curl tar gzip sha256sum awk sed grep ip ping sysctl modprobe ss)
+missing=()
+for cmd in "${REQUIRED_CMDS[@]}"; do
+  command -v "$cmd" >/dev/null 2>&1 || missing+=("$cmd")
+done
+
+if [ "${#missing[@]}" -gt 0 ]; then
+  say "  missing: ${missing[*]}"
+  PM="$(detect_pm)"
+  if [ -n "$PM" ]; then
+    say "  installing prerequisites with $PM ..."
+    pm_install "$PM"
+  else
+    die "No supported package manager (apt, dnf, yum, apk, zypper, pacman) to install: ${missing[*]}"
+  fi
+  still=()
+  for cmd in "${REQUIRED_CMDS[@]}"; do
+    command -v "$cmd" >/dev/null 2>&1 || still+=("$cmd")
+  done
+  if [ "${#still[@]}" -gt 0 ]; then
+    die "These prerequisites are still missing after the install: ${still[*]}. Install them manually and run the installer again."
+  fi
+  say "  prerequisites installed"
+else
+  say "  all prerequisites are already installed"
+fi
+say "  tools: ${REQUIRED_CMDS[*]}"
+
+say "Step 3/5: download Tunnel $VERSION ($TARGET)"
 ver="${VERSION#v}"
 asset="tunnel-${ver}-${TARGET}.tar.gz"
 tmp=$(mktemp -d)
@@ -71,7 +136,7 @@ binary=$(find "$tmp/src" -maxdepth 2 -type f -name tunnel | head -1)
 [ -n "$binary" ] || die "The package does not contain the tunnel binary."
 [ -x "$binary" ] || chmod 0755 "$binary"
 
-say "Step 4/4: install files"
+say "Step 4/5: install files"
 install -d -m 0755 "$PREFIX" "$PREFIX/bin"
 install -m 0755 "$binary" "$PREFIX/bin/tunnel"
 "$PREFIX/bin/tunnel" --version >/dev/null || die "The tunnel binary does not run on this server."
@@ -88,15 +153,17 @@ EOF
 chmod 0755 /usr/local/bin/tunnel
 install -d -m 0700 /etc/tunnel
 
-say ""
-say "Tunnel $ver is installed in $PREFIX."
-say "Open the menu again at any time with: sudo tunnel"
-say ""
-
+say "Step 5/5: check BBR / BBRv3 on this kernel"
 export TUNNEL_ETC="${TUNNEL_ETC:-/etc/tunnel}"
 export TUNNEL_STATE="${TUNNEL_STATE:-/var/lib/tunnel}"
 export TUNNEL_LOG="${TUNNEL_LOG:-/var/log/tunnel}"
 export TUNNEL_OPT="$PREFIX"
+"$PREFIX/bin/tunnel" tune --verify 2>/dev/null | sed 's/^/  /' || true
+
+say ""
+say "Tunnel $ver is installed in $PREFIX."
+say "Open the menu again at any time with: sudo tunnel"
+say ""
 rm -rf "$tmp"
 trap - EXIT
 

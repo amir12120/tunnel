@@ -206,7 +206,11 @@ fn menu_tune(cfg: &mut Config) {
             if target.is_empty() { "-".to_string() } else { target }
         }
     );
-    let choice = match prompt_choice("Action", &["now", "show", "on", "off", "interval", "bbr", "mtu"], "now") {
+    let choice = match prompt_choice(
+        "Action",
+        &["now", "verify", "rollback", "show", "on", "off", "interval", "bbr", "mtu"],
+        "now",
+    ) {
         Ok(value) => value,
         Err(e) => {
             println!("  {}", e);
@@ -221,6 +225,19 @@ fn menu_tune(cfg: &mut Config) {
             }
             let report = tune::apply(cfg);
             println!("{}", tune::summary(&report));
+        }
+        "verify" => {
+            println!("{}", tune::verify_text());
+        }
+        "rollback" => {
+            if !crate::util::is_root() {
+                println!("  Run rollback with sudo: sudo tunnel tune --rollback");
+                return;
+            }
+            match tune::rollback() {
+                Ok(text) => println!("{}", text),
+                Err(e) => println!("  {}", e),
+            }
         }
         "show" => match tune::last_report() {
             Some(report) => println!("{}", tune::summary(&report)),

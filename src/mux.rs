@@ -1,0 +1,541 @@
+//! Multiplexed transport: one TCP connection between the two servers carries
+//! every TCP stream and every UDP session.
+//!
+//! Frame layout (big-endian):
+//!   [kind: u8][stream: u32][len: u32][payload: len bytes]
+//!
+//! Flow control: every stream has a byte window (`STREAM_WINDOW`). A sender
+//! reserves bytes before it queues a DATA frame; the receiver gives the bytes
+//! back with a WINDOW frame after it wrote them to the local socket or sent
+//! the UDP datagram. Queues are bounded, so slow sockets push back on the
+//! senders instead of growing memory.
+
+use std::collections::HashMap;
+use std::io;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
+use tokio::net::TcpStream;
+use tokio::sync::{mpsc, Notify};
+
+pub const HEADER: usize = 9;
+pub const MAX_PAYLOAD: usize = 65535;
+/// Size of one TCP chunk in a DATA frame.
+pub const TCP_CHUNK: usize = 16 * 1024;
+/// Initial credit in bytes for each stream or UDP session, in each direction.
+pub const STREAM_WINDOW: u32 = 1 << 20;
+/// Bound of the frame queue to the writer task (frames).
+pub const WRITE_QUEUE: usize = 128;
+/// Bound of the incoming event queue of one stream (events).
+pub const EVENT_QUEUE: usize = 256;
+pub const HEARTBEAT: Duration = Duration::from_secs(10);
+pub const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(35);
+
+pub mod kind {
+    pub const REGISTER: u8 = 1;
+    pub const REGISTERED: u8 = 2;
+    pub const REGISTER_END: u8 = 3;
+    pub const OPEN: u8 = 4;
+    pub const DATA: u8 = 5;
+    pub const WINDOW: u8 = 6;
+    pub const FIN: u8 = 7;
+    pub const RESET: u8 = 8;
+    pub const PING: u8 = 9;
+    pub const PONG: u8 = 10;
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Frame {
+    pub kind: u8,
+    pub stream: u32,
+    pub payload: Vec<u8>,
+}
+
+impl Frame {
+    pub fn control(kind: u8, payload: Vec<u8>) -> Frame {
+        Frame { kind, stream: 0, payload }
+    }
+
+    pub fn open(stream: u32, payload: Vec<u8>) -> Frame {
+        Frame { kind: kind::OPEN, stream, payload }
+    }
+
+    pub fn data(stream: u32, payload: Vec<u8>) -> Frame {
+        Frame { kind: kind::DATA, stream, payload }
+    }
+
+    pub fn window(stream: u32, bytes: u32) -> Frame {
+        Frame { kind: kind::WINDOW, stream, payload: bytes.to_be_bytes().to_vec() }
+    }
+
+    pub fn fin(stream: u32) -> Frame {
+        Frame { kind: kind::FIN, stream, payload: Vec::new() }
+    }
+
+    pub fn reset(stream: u32) -> Frame {
+        Frame { kind: kind::RESET, stream, payload: Vec::new() }
+    }
+
+    pub fn ping() -> Frame {
+        Frame { kind: kind::PING, stream: 0, payload: Vec::new() }
+    }
+
+    pub fn pong() -> Frame {
+        Frame { kind: kind::PONG, stream: 0, payload: Vec::new() }
+    }
+
+    pub fn window_bytes(&self) -> Option<u32> {
+        if self.payload.len() != 4 {
+            return None;
+        }
+        Some(u32::from_be_bytes([
+            self.payload[0],
+            self.payload[1],
+            self.payload[2],
+            self.payload[3],
+        ]))
+    }
+}
+
+pub async fn write_frame<W: AsyncWrite + Unpin>(writer: &mut W, frame: &Frame) -> io::Result<()> {
+    if frame.payload.len() > MAX_PAYLOAD {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "frame payload too large"));
+    }
+    let mut buf = Vec::with_capacity(HEADER + frame.payload.len());
+    buf.push(frame.kind);
+    buf.extend_from_slice(&frame.stream.to_be_bytes());
+    buf.extend_from_slice(&(frame.payload.len() as u32).to_be_bytes());
+    buf.extend_from_slice(&frame.payload);
+    writer.write_all(&buf).await
+}
+
+/// Read one frame. `Ok(None)` means the stream ended between frames.
+pub async fn read_frame<R: AsyncRead + Unpin>(reader: &mut R) -> io::Result<Option<Frame>> {
+    let mut header = [0u8; HEADER];
+    match reader.read_exact(&mut header).await {
+        Ok(_) => {}
+        Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
+        Err(e) => return Err(e),
+    }
+    let kind = header[0];
+    let stream = u32::from_be_bytes([header[1], header[2], header[3], header[4]]);
+    let len = u32::from_be_bytes([header[5], header[6], header[7], header[8]]) as usize;
+    if len > MAX_PAYLOAD {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "frame payload too large"));
+    }
+    let mut payload = vec![0u8; len];
+    if len > 0 {
+        reader.read_exact(&mut payload).await?;
+    }
+    Ok(Some(Frame { kind, stream, payload }))
+}
+
+pub fn buffered(stream: OwnedReadHalf) -> BufReader<OwnedReadHalf> {
+    BufReader::with_capacity(64 * 1024, stream)
+}
+
+/// Cloneable handle to the writer task of one connection.
+#[derive(Clone)]
+pub struct FrameSender {
+    tx: mpsc::Sender<Frame>,
+    closed: Arc<AtomicBool>,
+    notify: Arc<Notify>,
+}
+
+/// Start the writer task. It sends a PING when nothing else was written for
+/// `HEARTBEAT`, and marks the connection closed when writing fails.
+pub fn spawn_writer(mut writer: OwnedWriteHalf) -> (FrameSender, tokio::task::JoinHandle<()>) {
+    let (tx, mut rx) = mpsc::channel::<Frame>(WRITE_QUEUE);
+    let closed = Arc::new(AtomicBool::new(false));
+    let notify = Arc::new(Notify::new());
+    let sender = FrameSender { tx, closed: closed.clone(), notify: notify.clone() };
+    let handle = tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(HEARTBEAT);
+        ticker.tick().await;
+        loop {
+            let frame = tokio::select! {
+                received = rx.recv() => match received {
+                    Some(frame) => frame,
+                    None => break,
+                },
+                _ = ticker.tick() => Frame::ping(),
+                _ = notify.notified() => break,
+            };
+            if write_frame(&mut writer, &frame).await.is_err() {
+                break;
+            }
+            if closed.load(Ordering::SeqCst) {
+                break;
+            }
+        }
+        closed.store(true, Ordering::SeqCst);
+        notify.notify_waiters();
+        let _ = writer.shutdown().await;
+    });
+    (sender, handle)
+}
+
+impl FrameSender {
+    pub fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::SeqCst)
+    }
+
+    pub fn close(&self) {
+        self.closed.store(true, Ordering::SeqCst);
+        self.notify.notify_one();
+    }
+
+    /// Queue one frame. Waits when the queue is full (backpressure).
+    pub async fn send(&self, frame: Frame) -> bool {
+        if self.is_closed() {
+            return false;
+        }
+        match self.tx.send(frame).await {
+            Ok(()) => true,
+            Err(_) => {
+                self.close();
+                false
+            }
+        }
+    }
+
+    pub fn try_send(&self, frame: Frame) -> bool {
+        if self.is_closed() {
+            return false;
+        }
+        self.tx.try_send(frame).is_ok()
+    }
+}
+
+/// Byte credit for one direction of one stream (or UDP session).
+pub struct Window {
+    available: AtomicU32,
+    notify: Notify,
+    closed: AtomicBool,
+}
+
+pub const MAX_WINDOW: u32 = 64 << 20;
+
+impl Window {
+    pub fn new(bytes: u32) -> Arc<Window> {
+        Arc::new(Window {
+            available: AtomicU32::new(bytes),
+            notify: Notify::new(),
+            closed: AtomicBool::new(false),
+        })
+    }
+
+    /// Wait until `bytes` of credit are available, then take them.
+    pub async fn reserve(&self, bytes: usize) -> bool {
+        let need = bytes as u32;
+        if bytes == 0 || bytes > MAX_PAYLOAD {
+            return false;
+        }
+        loop {
+            if self.closed.load(Ordering::SeqCst) {
+                return false;
+            }
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            let current = self.available.load(Ordering::Acquire);
+            if current >= need {
+                if self
+                    .available
+                    .compare_exchange(current, current - need, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+                {
+                    return true;
+                }
+                continue;
+            }
+            notified.await;
+        }
+    }
+
+    pub fn add(&self, bytes: u32) {
+        let _ = self.available.try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+            Some(cur.saturating_add(bytes).min(MAX_WINDOW))
+        });
+        self.notify.notify_waiters();
+    }
+
+    pub fn close(&self) {
+        self.closed.store(true, Ordering::SeqCst);
+        self.notify.notify_waiters();
+    }
+}
+
+#[derive(Debug)]
+pub enum StreamEvent {
+    Data(Vec<u8>),
+    /// The remote side closed its write direction (half close).
+    Fin,
+    /// The stream is aborted (error, unknown stream, timeout).
+    Reset,
+}
+
+/// One stream inside one connection.
+pub struct StreamCtx {
+    pub events_tx: mpsc::Sender<StreamEvent>,
+    pub window: Arc<Window>,
+}
+
+#[derive(Default)]
+pub struct StreamMap {
+    inner: Mutex<HashMap<u32, Arc<StreamCtx>>>,
+}
+
+impl StreamMap {
+    fn get(&self, id: u32) -> Option<Arc<StreamCtx>> {
+        self.inner.lock().unwrap().get(&id).cloned()
+    }
+
+    fn insert(&self, id: u32, ctx: Arc<StreamCtx>) {
+        self.inner.lock().unwrap().insert(id, ctx);
+    }
+
+    fn remove(&self, id: u32) {
+        self.inner.lock().unwrap().remove(&id);
+    }
+
+    fn len(&self) -> usize {
+        self.inner.lock().unwrap().len()
+    }
+
+    fn close_all(&self) {
+        let mut map = self.inner.lock().unwrap();
+        for ctx in map.values() {
+            ctx.window.close();
+        }
+        map.clear();
+    }
+}
+
+/// One multiplexed connection and its stream table.
+pub struct MuxSession {
+    pub id: u64,
+    pub sender: FrameSender,
+    streams: StreamMap,
+}
+
+impl MuxSession {
+    pub fn new(id: u64, sender: FrameSender) -> Arc<MuxSession> {
+        Arc::new(MuxSession { id, sender, streams: StreamMap::default() })
+    }
+
+    /// Register a stream with a new receive queue and a fresh send window.
+    pub fn bind(&self, id: u32, events_tx: mpsc::Sender<StreamEvent>) -> Arc<StreamCtx> {
+        let ctx = Arc::new(StreamCtx { events_tx, window: Window::new(STREAM_WINDOW) });
+        self.streams.insert(id, ctx.clone());
+        ctx
+    }
+
+    pub fn ctx(&self, id: u32) -> Option<Arc<StreamCtx>> {
+        self.streams.get(id)
+    }
+
+    pub fn remove(&self, id: u32) {
+        if let Some(ctx) = self.streams.get(id) {
+            ctx.window.close();
+        }
+        self.streams.remove(id);
+    }
+
+    pub fn stream_count(&self) -> usize {
+        self.streams.len()
+    }
+
+    /// Send one DATA frame (one TCP chunk or one UDP datagram) after taking
+    /// the same number of bytes from the send window.
+    pub async fn send_data(&self, id: u32, data: Vec<u8>) -> bool {
+        let Some(ctx) = self.ctx(id) else {
+            return false;
+        };
+        if data.len() > MAX_PAYLOAD {
+            return false;
+        }
+        if !ctx.window.reserve(data.len()).await {
+            return false;
+        }
+        self.sender.send(Frame::data(id, data)).await
+    }
+
+    /// Give credit back to the remote sender after consuming data.
+    pub async fn credit(&self, id: u32, bytes: usize) {
+        if bytes == 0 || self.ctx(id).is_none() {
+            return;
+        }
+        let _ = self.sender.send(Frame::window(id, bytes as u32)).await;
+    }
+
+    pub fn close(&self) {
+        self.sender.close();
+        self.streams.close_all();
+    }
+}
+
+/// Bridge one local TCP socket and one mux stream.
+///
+/// * local read -> DATA frames (reserving window credit)
+/// * DATA frames -> local write, then WINDOW credit back
+/// * local EOF -> FIN; remote FIN -> shutdown of the local write half
+/// * RESET or an I/O error -> RESET frame and stop
+pub async fn bridge_tcp(
+    socket: TcpStream,
+    session: Arc<MuxSession>,
+    id: u32,
+    mut events: mpsc::Receiver<StreamEvent>,
+) {
+    let _ = socket.set_nodelay(true);
+    let (mut reader, mut writer) = socket.into_split();
+    let mut buf = vec![0u8; TCP_CHUNK];
+    let mut read_done = false;
+    let mut write_done = false;
+    loop {
+        if read_done && write_done {
+            break;
+        }
+        tokio::select! {
+            result = reader.read(&mut buf), if !read_done => {
+                match result {
+                    Ok(0) => {
+                        read_done = true;
+                        let _ = session.sender.send(Frame::fin(id)).await;
+                    }
+                    Ok(n) => {
+                        let data = buf[..n].to_vec();
+                        if !session.send_data(id, data).await {
+                            let _ = session.sender.try_send(Frame::reset(id));
+                            break;
+                        }
+                    }
+                    Err(_) => {
+                        let _ = session.sender.try_send(Frame::reset(id));
+                        break;
+                    }
+                }
+            }
+            event = events.recv(), if !write_done => {
+                match event {
+                    Some(StreamEvent::Data(data)) => {
+                        if writer.write_all(&data).await.is_err() {
+                            let _ = session.sender.try_send(Frame::reset(id));
+                            break;
+                        }
+                        session.credit(id, data.len()).await;
+                    }
+                    Some(StreamEvent::Fin) | None => {
+                        write_done = true;
+                        let _ = writer.shutdown().await;
+                    }
+                    Some(StreamEvent::Reset) => break,
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn frames_roundtrip_on_a_stream() {
+        let (mut a, mut b) = tokio::io::duplex(4096);
+        let frames = vec![
+            Frame::control(kind::REGISTER, b"{\"name\":\"x\"}".to_vec()),
+            Frame::open(7, b"meta".to_vec()),
+            Frame::data(7, vec![9u8; 1024]),
+            Frame::window(7, 512),
+            Frame::fin(7),
+            Frame::reset(8),
+            Frame::ping(),
+            Frame::pong(),
+        ];
+        let to_send = frames.clone();
+        let sender = tokio::spawn(async move {
+            for frame in &to_send {
+                write_frame(&mut a, frame).await.unwrap();
+            }
+            a.shutdown().await.unwrap();
+        });
+        let mut got = Vec::new();
+        while let Some(frame) = read_frame(&mut b).await.unwrap() {
+            got.push(frame);
+        }
+        sender.await.unwrap();
+        assert_eq!(got, frames);
+        assert_eq!(got[3].window_bytes(), Some(512));
+        assert!(read_frame(&mut b).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn frame_header_is_nine_bytes_big_endian() {
+        let mut buf = Vec::new();
+        write_frame(&mut buf, &Frame::data(0x01020304, vec![1, 2, 3])).await.unwrap();
+        assert_eq!(buf.len(), HEADER + 3);
+        assert_eq!(buf[0], kind::DATA);
+        assert_eq!(&buf[1..5], &[1, 2, 3, 4]);
+        assert_eq!(&buf[5..9], &[0, 0, 0, 3]);
+        assert_eq!(&buf[9..], &[1, 2, 3]);
+    }
+
+    #[tokio::test]
+    async fn window_reserves_waits_and_releases() {
+        let window = Window::new(100);
+        assert!(window.reserve(60).await);
+        let w2 = window.clone();
+        let waiter = tokio::spawn(async move { w2.reserve(60).await });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(!waiter.is_finished());
+        window.add(40);
+        assert!(waiter.await.unwrap());
+        // 100 - 60 - 60 + 40 = 20 bytes are left.
+        window.add(10);
+        assert!(window.reserve(30).await);
+        let w3 = window.clone();
+        let blocked = tokio::spawn(async move { w3.reserve(1).await });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(!blocked.is_finished());
+        blocked.abort();
+    }
+
+    #[tokio::test]
+    async fn window_close_wakes_waiters() {
+        let window = Window::new(10);
+        let w2 = window.clone();
+        let waiter = tokio::spawn(async move { w2.reserve(50).await });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        window.close();
+        assert!(!waiter.await.unwrap());
+        assert!(!window.reserve(1).await);
+    }
+
+    #[tokio::test]
+    async fn closed_sender_refuses_frames() {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client = TcpStream::connect(addr).await.unwrap();
+        let (_server, _) = listener.accept().await.unwrap();
+        let (_, writer) = client.into_split();
+        let (sender, handle) = spawn_writer(writer);
+        assert!(sender.send(Frame::ping()).await);
+        sender.close();
+        assert!(!sender.send(Frame::ping()).await);
+        handle.abort();
+    }
+
+    #[test]
+    fn oversized_frame_is_rejected() {
+        let frame = Frame::data(1, vec![0u8; MAX_PAYLOAD + 1]);
+        let mut buf = Vec::new();
+        let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        runtime.block_on(async {
+            assert!(write_frame(&mut buf, &frame).await.is_err());
+        });
+    }
+}

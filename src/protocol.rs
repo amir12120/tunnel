@@ -1,67 +1,66 @@
-//! Wire protocol between the Iran entry server and the foreign relay.
+//! Tunnel protocol v2: handshake, pairing data and session metadata.
 //!
-//! The control connection carries newline-delimited JSON messages. Each user
-//! TCP connection or UDP flow gets its own data connection to the entry server:
-//! the data connection starts with one JSON line (DataHello) and then carries
-//! raw bytes (TCP) or length-prefixed datagrams (UDP).
+//! One IPv6 TCP connection per relay session carries the JSON handshake
+//! (`hello` / `welcome`, one line each) and then multiplexed binary frames
+//! (see `mux.rs`). All user TCP connections and UDP sessions share this one
+//! connection.
 
 use serde::{Deserialize, Serialize};
 use std::io;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 pub const MAX_LINE: usize = 16 * 1024;
-pub const MAX_DATAGRAM: usize = 65535;
-/// How often the control connections send a keepalive, and how long a silent
-/// control connection may stay open.
-pub const HEARTBEAT: std::time::Duration = std::time::Duration::from_secs(10);
-pub const HEARTBEAT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(35);
+pub const PROTOCOL_VERSION: u32 = 2;
+pub const FEATURES: [&str; 3] = ["mux-v2", "udp-datagram", "reconnect"];
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Control {
-    /// Relay -> entry: first message on the control connection.
+    /// Relay -> entry: first message on the connection.
     Hello {
         token: String,
         role: String,
         version: String,
+        proto: u32,
     },
     /// Entry -> relay: authentication accepted.
     Welcome {
         version: String,
+        proto: u32,
         udp_packet_size: u16,
+        features: Vec<String>,
     },
-    /// Entry -> relay: a problem (bad token, etc).
+    /// Entry -> relay: a problem (bad token, old protocol, ...).
     Error { error: String },
-    /// Relay -> entry: publish a public port.
-    Register {
-        name: String,
-        proto: String,
-        remote_port: u16,
-        local_port: u16,
-    },
-    /// Entry -> relay: answer to Register.
-    Registered { name: String, ok: bool },
-    /// Entry -> relay: a user arrived; open a data connection for this id.
-    Open {
-        id: u64,
-        proxy: String,
-        kind: String,
-        local_port: u16,
-        remote_port: u16,
-    },
-    /// Relay -> entry: the panel port could not be reached.
-    OpenFailed { id: u64, error: String },
-    /// Keepalive in both directions (no answer needed).
-    Keepalive,
 }
 
-/// First line on every data connection (relay -> entry).
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct DataHello {
-    #[serde(rename = "type")]
+/// Relay -> entry: publish a public port (one proxy).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RegisterMeta {
+    pub name: String,
+    pub proto: String,
+    pub local_port: u16,
+    pub remote_port: u16,
+}
+
+/// Entry -> relay: answer to Register.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RegisteredReply {
+    pub name: String,
+    pub ok: bool,
+}
+
+/// Entry -> relay: metadata of an OPEN frame (one user TCP connection or one
+/// UDP session). `resume` is true when an existing UDP session is re-attached
+/// after a short reconnect.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct OpenMeta {
     pub kind: String,
-    pub token: String,
-    pub id: u64,
+    pub proxy: String,
+    pub local_port: u16,
+    pub remote_port: u16,
+    #[serde(default)]
+    pub resume: bool,
 }
 
 /// Compare two secrets without an early exit on the first different byte.
@@ -78,7 +77,7 @@ pub fn token_eq(a: &str, b: &str) -> bool {
 }
 
 /// Read one line byte by byte. This never reads past '\n', so the same stream
-/// can be used for raw data right after the call.
+/// can be used for binary frames right after the call.
 pub async fn read_line_raw<S: AsyncRead + Unpin>(stream: &mut S, limit: usize) -> io::Result<Option<String>> {
     let mut buf: Vec<u8> = Vec::with_capacity(128);
     let mut byte = [0u8; 1];
@@ -113,39 +112,6 @@ pub async fn write_json_line<W: AsyncWrite + Unpin, T: Serialize>(writer: &mut W
     writer.flush().await
 }
 
-/// Write one UDP datagram frame: 2-byte big-endian length + payload.
-pub async fn write_frame<W: AsyncWrite + Unpin>(writer: &mut W, data: &[u8]) -> io::Result<()> {
-    if data.len() > MAX_DATAGRAM {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "datagram too large"));
-    }
-    writer.write_all(&(data.len() as u16).to_be_bytes()).await?;
-    writer.write_all(data).await?;
-    writer.flush().await
-}
-
-/// Read one UDP datagram frame. None means the stream ended cleanly.
-pub async fn read_frame<R: AsyncRead + Unpin>(reader: &mut R) -> io::Result<Option<Vec<u8>>> {
-    let mut header = [0u8; 2];
-    match reader.read_exact(&mut header).await {
-        Ok(_) => {}
-        Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
-        Err(e) => return Err(e),
-    }
-    let len = u16::from_be_bytes(header) as usize;
-    let mut buf = vec![0u8; len];
-    reader.read_exact(&mut buf).await?;
-    Ok(Some(buf))
-}
-
-#[cfg(test)]
-pub fn parse_control(line: &str) -> Option<Control> {
-    serde_json::from_str::<Control>(line).ok()
-}
-
-pub fn buffered<S: AsyncRead + Unpin>(stream: S) -> BufReader<S> {
-    BufReader::with_capacity(8 * 1024, stream)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -157,47 +123,78 @@ mod tests {
                 token: "t".into(),
                 role: "relay".into(),
                 version: "1.0.0".into(),
+                proto: PROTOCOL_VERSION,
             },
-            Control::Register {
-                name: "vless-443-tcp".into(),
-                proto: "tcp".into(),
-                remote_port: 443,
-                local_port: 8443,
+            Control::Welcome {
+                version: "1.0.0".into(),
+                proto: PROTOCOL_VERSION,
+                udp_packet_size: 1500,
+                features: FEATURES.iter().map(|s| s.to_string()).collect(),
             },
-            Control::Registered {
-                name: "vless-443-tcp".into(),
-                ok: true,
-            },
-            Control::Open {
-                id: 7,
-                proxy: "vless-443-tcp".into(),
-                kind: "tcp".into(),
-                local_port: 443,
-                remote_port: 443,
-            },
-            Control::OpenFailed {
-                id: 7,
-                error: "no panel".into(),
-            },
+            Control::Error { error: "bad token".into() },
         ];
         for message in messages {
             let mut buf = Vec::new();
             write_json_line(&mut buf, &message).await.unwrap();
             let line = String::from_utf8(buf).unwrap();
             assert!(line.ends_with('\n'));
-            assert_eq!(parse_control(line.trim()).unwrap(), message);
+            let back: Control = serde_json::from_str(line.trim()).unwrap();
+            assert_eq!(back, message);
         }
+    }
+
+    #[test]
+    fn handshake_json_has_expected_tags() {
+        let hello = Control::Hello {
+            token: "abc".into(),
+            role: "relay".into(),
+            version: "1.0.0".into(),
+            proto: 2,
+        };
+        let text = serde_json::to_string(&hello).unwrap();
+        assert!(text.contains("\"type\":\"hello\""), "{}", text);
+        assert!(text.contains("\"proto\":2"), "{}", text);
+    }
+
+    #[test]
+    fn metadata_roundtrip() {
+        let register = RegisterMeta {
+            name: "vless-443-tcp".into(),
+            proto: "tcp".into(),
+            local_port: 443,
+            remote_port: 443,
+        };
+        let text = serde_json::to_string(&register).unwrap();
+        assert_eq!(serde_json::from_str::<RegisterMeta>(&text).unwrap(), register);
+
+        let open = OpenMeta {
+            kind: "udp".into(),
+            proxy: "vless-443-udp".into(),
+            local_port: 443,
+            remote_port: 443,
+            resume: true,
+        };
+        let text = serde_json::to_string(&open).unwrap();
+        assert_eq!(serde_json::from_str::<OpenMeta>(&text).unwrap(), open);
+        // Old metadata without "resume" is still accepted.
+        let plain = r#"{"kind":"tcp","proxy":"a-tcp","local_port":80,"remote_port":80}"#;
+        let back: OpenMeta = serde_json::from_str(plain).unwrap();
+        assert!(!back.resume);
+
+        let reply = RegisteredReply { name: "a-tcp".into(), ok: true };
+        let text = serde_json::to_string(&reply).unwrap();
+        assert_eq!(serde_json::from_str::<RegisteredReply>(&text).unwrap(), reply);
     }
 
     #[tokio::test]
     async fn raw_line_does_not_eat_following_bytes() {
-        let data = b"{\"type\":\"data\"}\nRAWBYTES";
+        let data = b"{\"type\":\"hello\"}\nFRAMEBYTES";
         let mut cursor = std::io::Cursor::new(&data[..]);
         let line = read_line_raw(&mut cursor, MAX_LINE).await.unwrap().unwrap();
-        assert_eq!(line, "{\"type\":\"data\"}");
+        assert_eq!(line, "{\"type\":\"hello\"}");
         let mut rest = Vec::new();
         cursor.read_to_end(&mut rest).await.unwrap();
-        assert_eq!(&rest, b"RAWBYTES");
+        assert_eq!(&rest, b"FRAMEBYTES");
     }
 
     #[tokio::test]
@@ -215,37 +212,11 @@ mod tests {
         assert!(read_line_raw(&mut cursor, 4).await.is_err());
     }
 
-    #[tokio::test]
-    async fn frames_roundtrip() {
-        let mut buf = Vec::new();
-        write_frame(&mut buf, b"ping").await.unwrap();
-        write_frame(&mut buf, b"").await.unwrap();
-        write_frame(&mut buf, &vec![7u8; 1400]).await.unwrap();
-        let mut cursor = std::io::Cursor::new(buf);
-        assert_eq!(read_frame(&mut cursor).await.unwrap().unwrap(), b"ping");
-        assert_eq!(read_frame(&mut cursor).await.unwrap().unwrap(), b"");
-        assert_eq!(read_frame(&mut cursor).await.unwrap().unwrap().len(), 1400);
-        assert!(read_frame(&mut cursor).await.unwrap().is_none());
-    }
-
     #[test]
     fn token_compare() {
         assert!(token_eq("secret", "secret"));
         assert!(!token_eq("secret", "secreX"));
         assert!(!token_eq("secret", "secre"));
         assert!(token_eq("", ""));
-    }
-
-    #[test]
-    fn data_hello_json() {
-        let hello = DataHello {
-            kind: "data".into(),
-            token: "abc".into(),
-            id: 42,
-        };
-        let text = serde_json::to_string(&hello).unwrap();
-        assert!(text.contains("\"type\":\"data\""));
-        let back: DataHello = serde_json::from_str(&text).unwrap();
-        assert_eq!(back.id, 42);
     }
 }
