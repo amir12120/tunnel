@@ -34,8 +34,8 @@ jobs:
         run: rustc --version && cargo --version
       - name: Build
         run: cargo build --release --locked
-      - name: Unit tests
-        run: cargo test --locked --bin tunnel
+      - name: Unit and end-to-end tests
+        run: cargo test --locked
 
   install:
     name: Installer on Linux (asset download, setup, commands)
@@ -76,9 +76,9 @@ jobs:
           set -euo pipefail
           test -x /tmp/tn-install/bin/tunnel
           test -x /usr/local/bin/tunnel
-          test -f /etc/tunnel/config.toml
-          grep -q 'role = "iran"' /etc/tunnel/config.toml
-          grep -q 'public_addr = "2001:db8::1"' /etc/tunnel/config.toml
+          sudo test -f /etc/tunnel/config.toml
+          sudo grep -q 'role = "iran"' /etc/tunnel/config.toml
+          sudo grep -q 'public_addr = "2001:db8::1"' /etc/tunnel/config.toml
           tunnel --version
           tunnel --help
           tunnel tune --verify | tee /tmp/bbr.txt

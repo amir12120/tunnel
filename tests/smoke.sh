@@ -145,17 +145,24 @@ grep -q 'name = "vless-443"' "$WORK/foreign/etc/config.toml" || fail "vless-443 
 grep -q 'name = "dual-18090"' "$WORK/foreign/etc/config.toml" || fail "dual-18090 in config"
 
 start_entry() {
-  iran run >>"$WORK/entry.out" 2>&1 &
+  # Run the binary directly here: $! must be the tunnel process itself, so
+  # stop_relay really closes the relay (a shell function would add a subshell).
+  TUNNEL_ETC="$WORK/iran/etc" TUNNEL_STATE="$WORK/iran/state" TUNNEL_LOG="$WORK/iran/log" \
+    "$BIN" run >>"$WORK/entry.out" 2>&1 &
   ENTRY_PID=$!
 }
 start_relay() {
-  foreign run >>"$WORK/relay.out" 2>&1 &
+  TUNNEL_ETC="$WORK/foreign/etc" TUNNEL_STATE="$WORK/foreign/state" TUNNEL_LOG="$WORK/foreign/log" \
+    "$BIN" run >>"$WORK/relay.out" 2>&1 &
   RELAY_PID=$!
 }
 stop_relay() {
-  [ -n "$RELAY_PID" ] && kill "$RELAY_PID" 2>/dev/null || true
+  if [ -n "$RELAY_PID" ]; then
+    kill "$RELAY_PID" 2>/dev/null || true
+    wait "$RELAY_PID" 2>/dev/null || true
+  fi
   RELAY_PID=""
-  sleep 0.6
+  sleep 0.4
 }
 restart_relay() {
   stop_relay
