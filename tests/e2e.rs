@@ -625,12 +625,16 @@ fn menu_lists_options_and_manages_tunnels() {
 
     // Option 11 on the Iran server prints the pairing code.
     let out = pipe_menu(&iran, "11\n0\n");
-    let pair_now = out
+    let start = out
+        .find("tunnel://")
+        .unwrap_or_else(|| panic!("no pairing code in:\n{}", out));
+    let pair_now = out[start..]
         .lines()
-        .find(|line| line.starts_with("tunnel://"))
-        .unwrap_or_else(|| panic!("no pairing code in:\n{}", out))
+        .next()
+        .unwrap_or("")
         .trim()
         .to_string();
+    assert!(pair_now.starts_with("tunnel://") && pair_now.len() > 20, "{}", pair_now);
 
     // Option 11 on the foreign server connects with that pairing code.
     let out = pipe_menu(&foreign, &format!("11\n{}\n0\n", pair_now));
