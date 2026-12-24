@@ -51,7 +51,12 @@ PY
 mkdir -p "$WORK/iran/etc" "$WORK/foreign/etc"
 
 cat >"$WORK/panel.py" <<'PY'
-"""Fake VPN panel: HTTP on 18080, TCP echo and UDP echo on 18090."""
+"""Fake VPN panel: HTTP on 18180, TCP echo and UDP echo on 18190.
+
+The panel ports differ from the public ports (18080, 18090) because the panel
+and the entry server run on one machine here, and the entry server binds its
+public ports on :: (dual stack), which overlaps 127.0.0.1 on the same port.
+"""
 import http.server
 import socket
 import socketserver
@@ -106,9 +111,9 @@ def udp_echo(port):
         sock.sendto(b"UDP:" + data, addr)
 
 
-threading.Thread(target=lambda: Server(("127.0.0.1", 18080), Handler).serve_forever(), daemon=True).start()
-threading.Thread(target=tcp_echo, args=(18090,), daemon=True).start()
-threading.Thread(target=udp_echo, args=(18090,), daemon=True).start()
+threading.Thread(target=lambda: Server(("127.0.0.1", 18180), Handler).serve_forever(), daemon=True).start()
+threading.Thread(target=tcp_echo, args=(18190,), daemon=True).start()
+threading.Thread(target=udp_echo, args=(18190,), daemon=True).start()
 threading.Event().wait()
 PY
 
@@ -134,8 +139,8 @@ grep -q 'foreign_addr = "::1"' "$WORK/foreign/etc/config.toml" || fail "foreign 
 grep -q 'tunnel_port = 17000' "$WORK/foreign/etc/config.toml" || fail "foreign tunnel port"
 
 log "add two inbounds: TCP only and TCP+UDP on the same port"
-foreign new --name vless-443 --local 18080 --remote 18080 --proto tcp >/dev/null || fail "new vless-443"
-foreign new --name dual-18090 --local 18090 --remote 18090 --proto both >/dev/null || fail "new dual-18090"
+foreign new --name vless-443 --local 18180 --remote 18080 --proto tcp >/dev/null || fail "new vless-443"
+foreign new --name dual-18090 --local 18190 --remote 18090 --proto both >/dev/null || fail "new dual-18090"
 grep -q 'name = "vless-443"' "$WORK/foreign/etc/config.toml" || fail "vless-443 in config"
 grep -q 'name = "dual-18090"' "$WORK/foreign/etc/config.toml" || fail "dual-18090 in config"
 
@@ -324,7 +329,7 @@ print("100 parallel TCP connections ok")
 PY
 
 log "add a tunnel, edit it, then delete one tunnel"
-foreign new --name extra --local 18090 --remote 18092 --proto both >/dev/null || fail "new extra"
+foreign new --name extra --local 18190 --remote 18092 --proto both >/dev/null || fail "new extra"
 restart_relay
 wait_tcp ::1 18092 60 || fail "new tunnel port 18092 did not open"
 check_tcp ::1 18092 || fail "TCP on new tunnel"

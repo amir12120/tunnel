@@ -26,11 +26,14 @@ esac
 say "  system: Linux $(uname -m) (target $TARGET)"
 say "  kernel: $(uname -r 2>/dev/null || echo unknown)"
 
-# IPv6 must be enabled: the tunnel data path between the two servers uses IPv6.
+# The tunnel data path between the two servers needs IPv6. Check it, but keep
+# going when it is off (setup still asks for a real IPv6 address).
 if [ ! -s /proc/net/if_inet6 ] && ! ip -6 addr show scope global 2>/dev/null | grep -q 'inet6'; then
-  die "IPv6 is disabled on this server. Enable IPv6 first, then run the installer again."
+  say "  WARNING: IPv6 is not enabled on this server. Tunnel needs IPv6 between the two servers."
+  say "           Enable IPv6 before you run the setup (or before the foreign server connects)."
+else
+  say "  IPv6: enabled"
 fi
-say "  IPv6: enabled"
 
 if [ ! -d /run/systemd/system ] && ! command -v systemctl >/dev/null 2>&1; then
   say "  systemd: not found (the installer continues without the boot service)"

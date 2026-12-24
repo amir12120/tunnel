@@ -88,9 +88,10 @@ jobs:
       - name: Check the commands (pair, new, list, setting, status)
         run: |
           set -euo pipefail
-          pair=$(tunnel pair)
+          pair=$(sudo tunnel pair)
           echo "$pair" | grep -q '^tunnel://'
-          tunnel status --json | tee /tmp/status.json
+          sudo tunnel status --json > /tmp/status.json
+          cat /tmp/status.json
           python3 - <<'PY'
           import json
           data = json.load(open("/tmp/status.json"))
@@ -99,21 +100,21 @@ jobs:
           assert data["public_addr"] == "2001:db8::1", data
           print("status ok")
           PY
-          tunnel new --name vless --local 443 --remote 443 --proto both
-          tunnel list --json | python3 -c '
+          sudo tunnel new --name vless --local 443 --remote 443 --proto both
+          sudo tunnel list --json | python3 -c '
           import json, sys
           data = json.load(sys.stdin)
           assert len(data["tunnels"]) == 1, data
           assert data["tunnels"][0]["name"] == "vless", data
           print("list ok")
           '
-          tunnel setting --tunnel-port 7443
-          grep -q 'tunnel_port = 7443' /etc/tunnel/config.toml
+          sudo tunnel setting --tunnel-port 7443
+          sudo grep -q 'tunnel_port = 7443' /etc/tunnel/config.toml
           echo "commands ok"
       - name: Uninstall
         run: |
           set -euo pipefail
-          tunnel uninstall --yes
+          sudo tunnel uninstall --yes
           test ! -e /etc/tunnel/config.toml
           test ! -e /usr/local/bin/tunnel
           test ! -e /tmp/tn-install/bin/tunnel
