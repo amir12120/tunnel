@@ -452,6 +452,32 @@ grep -q "Tunnel 'menu-edit' deleted" "$WORK/menu-del.out" || { cat "$WORK/menu-d
 restart_relay
 wait_closed ::1 18098 30 || fail "menu deleted port 18098 stayed open"
 
+log "add many tunnels at once from the menu (comma-separated, same port on both servers)"
+printf '2\n18091,18093\ntcp\n0\n' | foreign >"$WORK/menu-bulk1.out" 2>&1 || fail "menu bulk tcp"
+grep -q "Batch result: 2 added, 0 updated, 0 unchanged, 0 failed." "$WORK/menu-bulk1.out" || { cat "$WORK/menu-bulk1.out"; fail "menu bulk tcp result"; }
+grep -q "Added tunnel 'vpn-18091': public 18091/tcp on the Iran server -> panel 127.0.0.1:18091 on the foreign server." "$WORK/menu-bulk1.out" || { cat "$WORK/menu-bulk1.out"; fail "menu bulk tcp tunnel"; }
+printf '2\n18091,18093\nudp\n0\n' | foreign >"$WORK/menu-bulk2.out" 2>&1 || fail "menu bulk udp"
+grep -q "Batch result: 0 added, 2 updated, 0 unchanged, 0 failed." "$WORK/menu-bulk2.out" || { cat "$WORK/menu-bulk2.out"; fail "menu bulk udp result"; }
+grep -q "Updated tunnel 'vpn-18091' to both" "$WORK/menu-bulk2.out" || { cat "$WORK/menu-bulk2.out"; fail "menu bulk udp tunnel"; }
+printf '2\n18093,18095\nboth\n0\n' | foreign >"$WORK/menu-bulk3.out" 2>&1 || fail "menu bulk both"
+grep -q "Batch result: 1 added, 0 updated, 1 unchanged, 0 failed." "$WORK/menu-bulk3.out" || { cat "$WORK/menu-bulk3.out"; fail "menu bulk both result"; }
+grep -q "Added tunnel 'vpn-18095': public 18095/both" "$WORK/menu-bulk3.out" || { cat "$WORK/menu-bulk3.out"; fail "menu bulk both tunnel"; }
+for name in vpn-18091 vpn-18093 vpn-18095; do
+  grep -A3 "name = \"$name\"" "$WORK/foreign/etc/config.toml" | grep -q 'proto = "both"' \
+    || { cat "$WORK/foreign/etc/config.toml"; fail "bulk tunnel $name is not both"; }
+done
+# Point the bulk tunnels at the fake panel (the panel and entry share one host
+# here, so the panel port differs from the public port) and use them live.
+foreign edit vpn-18091 --local 18190 >/dev/null || fail "edit vpn-18091"
+foreign edit vpn-18095 --local 18190 >/dev/null || fail "edit vpn-18095"
+restart_relay
+wait_tcp ::1 18091 60 || fail "bulk tunnel port 18091 did not open"
+wait_tcp ::1 18095 60 || fail "bulk tunnel port 18095 did not open"
+check_tcp ::1 18091 || fail "TCP on bulk tunnel 18091"
+check_udp ::1 18091 || fail "UDP on bulk tunnel 18091"
+check_tcp ::1 18095 || fail "TCP on bulk tunnel 18095"
+check_udp ::1 18095 || fail "UDP on bulk tunnel 18095"
+
 log "stop the relay and confirm the public port closes"
 stop_relay
 wait_closed ::1 18094 30 || fail "public port stayed open after the relay stopped"

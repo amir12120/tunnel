@@ -398,14 +398,78 @@ pub fn cmd_connect(args: &ConnectArgs) -> i32 {
 }
 
 // ----------------------------------------------------------------- tunnels
+/// Print the result of a port list and return (added, updated, unchanged, failed).
+pub fn report_batch(
+    cfg: &Config,
+    outcomes: &[config::BatchOutcome],
+) -> (usize, usize, usize, usize) {
+    let mut added = 0;
+    let mut updated = 0;
+    let mut unchanged = 0;
+    let mut failed = 0;
+    for outcome in outcomes {
+        match outcome.kind {
+            config::BatchKind::Added => {
+                added += 1;
+                println!(
+                    "Added tunnel '{}': public {}/{} on the Iran server -> panel 127.0.0.1:{} on the foreign server.",
+                    outcome.name, outcome.port, outcome.proto, outcome.port
+                );
+            }
+            config::BatchKind::Updated => {
+                updated += 1;
+                println!(
+                    "Updated tunnel '{}' to {}: public {}/{} -> panel 127.0.0.1:{}.",
+                    outcome.name, outcome.proto, outcome.port, outcome.proto, outcome.port
+                );
+            }
+            config::BatchKind::Unchanged => {
+                unchanged += 1;
+                println!(
+                    "Tunnel '{}' already has port {}/{} (no change).",
+                    outcome.name, outcome.port, outcome.proto
+                );
+            }
+            config::BatchKind::Failed => {
+                failed += 1;
+                println!("  port {}: {}", outcome.port, outcome.message);
+            }
+        }
+    }
+    println!(
+        "Batch result: {} added, {} updated, {} unchanged, {} failed.",
+        added, updated, unchanged, failed
+    );
+    if added + updated > 0 {
+        println!("Open the public ports above on the Iran server firewall (TCP and/or UDP).");
+        iran_note(cfg);
+    }
+    (added, updated, unchanged, failed)
+}
+
 pub fn cmd_new(args: &NewArgs) -> i32 {
     let mut cfg = Config::load();
     if cfg.role.is_empty() {
         die("Tunnel is not configured yet. Run: sudo tunnel setup");
     }
+    if let Some(list) = &args.ports {
+        let ports = config::parse_ports(list).unwrap_or_else(|e| die(&e));
+        let proto = args.proto.as_deref().unwrap_or("both");
+        let outcomes = cfg.add_batch(&ports, proto).unwrap_or_else(|e| die(&e));
+        let (added, updated, _unchanged, failed) = report_batch(&cfg, &outcomes);
+        if added + updated > 0 {
+            if let Err(e) = reload(&mut cfg, true) {
+                die(&e);
+            }
+        }
+        if failed > 0 {
+            die(&format!("{} port(s) failed.", failed));
+        }
+        return 0;
+    }
     let local = match args.local {
         Some(value) => value,
-        None => die("Give the panel port with --local, for example: sudo tunnel new --local 443 --remote 443 --proto both"),
+        None => die("Give the panel port with --local, or a port list with --ports 443,8443, for example: sudo tunnel new --ports 443,8443 --proto both"),
     };
     let tunnel = match cfg.add_tunnel(local, args.remote, args.proto.as_deref().unwrap_or("both"), args.name.as_deref()) {
         Ok(tunnel) => tunnel,

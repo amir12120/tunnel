@@ -682,6 +682,101 @@ fn menu_lists_options_and_manages_tunnels() {
 }
 
 #[test]
+fn menu_adds_many_ports_at_once_same_port_on_both_servers() {
+    let root = temp_dir("menu-bulk");
+    let iran = root.join("iran");
+    let foreign = root.join("foreign");
+    run_ok(
+        &iran,
+        &["setup", "--role", "iran", "--public-addr", "2001:db8::1", "--tunnel-port", "7000", "--no-service"],
+    );
+    let pair = run_ok(&iran, &["pair"]).trim().to_string();
+    run_ok(&foreign, &["setup", "--role", "foreign", "--pair", &pair, "--no-service"]);
+
+    // Step 1: all TCP ports in one entry. Each port is its own tunnel named vpn-<port>.
+    let out = pipe_menu(&foreign, "2\n443,8443,2053\ntcp\n0\n");
+    assert!(
+        out.contains("Added tunnel 'vpn-443': public 443/tcp on the Iran server -> panel 127.0.0.1:443 on the foreign server."),
+        "{}",
+        out
+    );
+    assert!(out.contains("Added tunnel 'vpn-8443': public 8443/tcp"), "{}", out);
+    assert!(out.contains("Added tunnel 'vpn-2053': public 2053/tcp"), "{}", out);
+    assert!(out.contains("Batch result: 3 added, 0 updated, 0 unchanged, 0 failed."), "{}", out);
+    let cfg = std::fs::read_to_string(foreign.join("etc").join("config.toml")).unwrap();
+    assert!(cfg.contains("name = \"vpn-443\""), "{}", cfg);
+    assert!(cfg.contains("proto = \"tcp\""), "{}", cfg);
+
+    // Step 2: all UDP ports in one entry. The same tunnels become both.
+    let out = pipe_menu(&foreign, "2\n443,8443,2053\nudp\n0\n");
+    assert!(out.contains("Updated tunnel 'vpn-443' to both: public 443/both -> panel 127.0.0.1:443."), "{}", out);
+    assert!(out.contains("Updated tunnel 'vpn-2053' to both"), "{}", out);
+    assert!(out.contains("Batch result: 0 added, 3 updated, 0 unchanged, 0 failed."), "{}", out);
+
+    // Step 3: TCP+UDP ports in one entry. Existing ports stay, new ports are added as both.
+    let out = pipe_menu(&foreign, "2\n2053,2083,2096\nboth\n0\n");
+    assert!(out.contains("Tunnel 'vpn-2053' already has port 2053/both (no change)."), "{}", out);
+    assert!(out.contains("Added tunnel 'vpn-2083': public 2083/both"), "{}", out);
+    assert!(out.contains("Added tunnel 'vpn-2096': public 2096/both"), "{}", out);
+    assert!(out.contains("Batch result: 2 added, 0 updated, 1 unchanged, 0 failed."), "{}", out);
+
+    let list: serde_json::Value =
+        serde_json::from_str(&run_ok(&foreign, &["list", "--json"])).unwrap();
+    let tunnels = list["tunnels"].as_array().unwrap();
+    assert_eq!(tunnels.len(), 5, "{:?}", tunnels);
+    for tunnel in tunnels {
+        let port = tunnel["remote_port"].as_u64().unwrap();
+        assert_eq!(tunnel["name"], format!("vpn-{}", port), "{:?}", tunnel);
+        assert_eq!(tunnel["local_port"].as_u64().unwrap(), port, "{:?}", tunnel);
+        assert_eq!(tunnel["proto"], "both", "{:?}", tunnel);
+    }
+
+    // One port: Enter keeps the same port on both servers and the vpn-<port> name.
+    let out = pipe_menu(&foreign, "2\n3000\n\n\n\n0\n");
+    assert!(
+        out.contains("Tunnel 'vpn-3000' added: public 3000/both on the Iran server -> panel 127.0.0.1:3000 on the foreign server."),
+        "{}",
+        out
+    );
+    let cfg = std::fs::read_to_string(foreign.join("etc").join("config.toml")).unwrap();
+    assert!(cfg.contains("name = \"vpn-3000\""), "{}", cfg);
+
+    // A bad port rejects the whole list and the menu stays open.
+    let out = pipe_menu(&foreign, "2\n443,abc\n0\n");
+    assert!(out.contains("'abc' is not a valid port"), "{}", out);
+    let list: serde_json::Value =
+        serde_json::from_str(&run_ok(&foreign, &["list", "--json"])).unwrap();
+    assert_eq!(list["tunnels"].as_array().unwrap().len(), 6);
+
+    // Reserved ports are reported and skipped; the other ports of the list are still added.
+    let out = pipe_menu(&foreign, "2\n3000,7000,3001\nboth\n0\n");
+    assert!(out.contains("Tunnel 'vpn-3000' already has port 3000/both (no change)."), "{}", out);
+    assert!(out.contains("port 7000: public port 7000 is used by the tunnel port"), "{}", out);
+    assert!(out.contains("Added tunnel 'vpn-3001': public 3001/both"), "{}", out);
+    assert!(out.contains("Batch result: 1 added, 0 updated, 1 unchanged, 1 failed."), "{}", out);
+    let list: serde_json::Value =
+        serde_json::from_str(&run_ok(&foreign, &["list", "--json"])).unwrap();
+    assert_eq!(list["tunnels"].as_array().unwrap().len(), 7);
+
+    // Single-port form: adding the other protocol to an existing same-port tunnel merges to both.
+    let out = pipe_menu(&foreign, "2\n5100\n\n\ntcp\n0\n");
+    assert!(out.contains("Tunnel 'vpn-5100' added: public 5100/tcp"), "{}", out);
+    let out = pipe_menu(&foreign, "2\n5100\n\n\nudp\n0\n");
+    assert!(out.contains("Tunnel 'vpn-5100' updated: public 5100/both -> panel 127.0.0.1:5100."), "{}", out);
+    let out = pipe_menu(&foreign, "2\n5100\n\n\nboth\n0\n");
+    assert!(out.contains("Tunnel 'vpn-5100' already has port 5100/both (no change)."), "{}", out);
+
+    // The same logic through the CLI --ports option.
+    let out = run_ok(&foreign, &["new", "--ports", "5000,5001", "--proto", "tcp"]);
+    assert!(out.contains("Batch result: 2 added, 0 updated, 0 unchanged, 0 failed."), "{}", out);
+    let out = run_ok(&foreign, &["new", "--ports", "5000", "--proto", "udp"]);
+    assert!(out.contains("Updated tunnel 'vpn-5000' to both"), "{}", out);
+    let (code, _out, err) = run_cli(&foreign, &["new", "--ports", "5000,7000", "--proto", "both"]);
+    assert_ne!(code, 0);
+    assert!(err.contains("1 port(s) failed"), "{}", err);
+}
+
+#[test]
 fn interactive_setup_asks_questions() {
     // Iran role, tunnel port, public IPv6 address (answers through stdin).
     let root = temp_dir("setup-qa");

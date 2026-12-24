@@ -82,7 +82,7 @@ curl -fsSL https://raw.githubusercontent.com/amir12120/tunnel/main/install.sh | 
 | گزینه | کار |
 | --- | --- |
 | ۱ | وضعیت |
-| ۲ | تانل جدید |
+| ۲ | تانل جدید (یک پورت یا لیست جدا با کاما؛ هر پورت یک تانل `vpn-<port>` با همان پورت روی هر دو سرور) |
 | ۳ | ویرایش تانل |
 | ۴ | حذف تانل |
 | ۵ | لیست تانل‌ها |
@@ -107,6 +107,7 @@ tunnel run
 tunnel pair
 tunnel connect [CODE] [--no-restart]
 tunnel new     --local PORT [--remote PORT] [--proto tcp|udp|both] [--name NAME]
+tunnel new     --ports PORT,PORT,... [--proto tcp|udp|both]
 tunnel edit    NAME [--new-name NAME] [--local PORT] [--remote PORT] [--proto tcp|udp|both]
 tunnel delete  NAME [--yes]
 tunnel list    [--json]
@@ -129,10 +130,16 @@ tunnel                         (منوی تعاملی)
 sudo tunnel new --name vless-443 --local 443 --remote 443 --proto both
 # اینباند دیگر: فقط UDP، پورت عمومی 8443 به پنل 8443
 sudo tunnel new --name hysteria --local 8443 --proto udp
+# چند تانل یک‌جا: همان پورت روی هر دو سرور، هر کدام به نام vpn-<port>
+sudo tunnel new --ports 443,8443,2053 --proto tcp
+# بعداً سمت UDP همان پورت‌ها را اضافه کنید: آن تانل‌ها both می‌شوند
+sudo tunnel new --ports 443,8443 --proto udp
 sudo tunnel status
 sudo tunnel status --json
 sudo tunnel tune --verify
 ```
+
+در گزینه ۲ منو و با `--ports`، هر پورت از لیست جدا با کاما (مثلاً `443,8443,2053`) یک تانل مجزا به نام `vpn-<port>` است و همان پورت روی پنل خارج و سرور ایران دارد. پروتکل (`tcp`، `udp` یا `both`) یک‌بار برای کل لیست انتخاب می‌شود. اگر پورت از قبل با پروتکل دیگر باشد، تانل `both` می‌شود؛ پورتی که پروتکل را دارد بدون تغییر می‌ماند. پورت‌های رزروشده یا متعارض گزارش و رد می‌شوند و بقیه پورت‌ها اضافه می‌شوند. تنظیمات و ری‌استارت سرویس برای هر لیست فقط یک‌بار انجام می‌شود.
 
 دستورهای `new`، `edit` و `delete` تنظیمات را ذخیره و در صورت نصب بودن سرویس را ری‌استارت می‌کنند.
 پورت‌های عمومی را در فایروال سرور ایران باز کنید:
@@ -216,5 +223,5 @@ cargo test --locked               # تست‌های واحد + tests/e2e.rs (ب�
 bash tests/smoke.sh               # تست دود لینوکس با پنل شبیه‌سازی‌شده (در «Deploy Smoke Tests»)
 ```
 
-فایل‌های انتشار (`v1.0.1`): `tunnel-1.0.1-x86_64-unknown-linux-gnu.tar.gz`، `tunnel-1.0.1-aarch64-unknown-linux-gnu.tar.gz`، `tunnel-1.0.1-checksums.txt`.
+فایل‌های انتشار (`v1.0.2`): `tunnel-1.0.2-x86_64-unknown-linux-gnu.tar.gz`، `tunnel-1.0.2-aarch64-unknown-linux-gnu.tar.gz`، `tunnel-1.0.2-checksums.txt`.
 ورک‌فلوی `Release` آن‌ها را می‌سازد و ورک‌فلوی `Deploy Smoke Tests` در هر push به `main` تست‌های واحد، نصب روی لینوکس و تست دود IPv6 را اجرا می‌کند.

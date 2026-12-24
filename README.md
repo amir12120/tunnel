@@ -82,7 +82,7 @@ The menu is shown after install and again with `sudo tunnel`.
 | Option | Action |
 | --- | --- |
 | 1 | Status |
-| 2 | New tunnel |
+| 2 | New tunnel (one port, or a comma-separated list; each port becomes a `vpn-<port>` tunnel with the same port on both servers) |
 | 3 | Edit tunnel |
 | 4 | Delete tunnel |
 | 5 | List tunnels |
@@ -107,6 +107,7 @@ tunnel run
 tunnel pair
 tunnel connect [CODE] [--no-restart]
 tunnel new     --local PORT [--remote PORT] [--proto tcp|udp|both] [--name NAME]
+tunnel new     --ports PORT,PORT,... [--proto tcp|udp|both]
 tunnel edit    NAME [--new-name NAME] [--local PORT] [--remote PORT] [--proto tcp|udp|both]
 tunnel delete  NAME [--yes]
 tunnel list    [--json]
@@ -129,10 +130,16 @@ Examples:
 sudo tunnel new --name vless-443 --local 443 --remote 443 --proto both
 # Another inbound: UDP only, public port 8443 -> panel 8443
 sudo tunnel new --name hysteria --local 8443 --proto udp
+# Many tunnels at once: same port on both servers, each named vpn-<port>
+sudo tunnel new --ports 443,8443,2053 --proto tcp
+# Add the UDP side of the same ports later: those tunnels become both
+sudo tunnel new --ports 443,8443 --proto udp
 sudo tunnel status
 sudo tunnel status --json
 sudo tunnel tune --verify
 ```
+
+In menu option 2 and with `--ports`, each port of a comma-separated list (for example `443,8443,2053`) is a separate tunnel named `vpn-<port>` with the same port on the foreign panel and on the Iran server. You choose `tcp`, `udp` or `both` once for the whole list. If a port already exists with the other protocol, the tunnel becomes `both`; a port that already covers the protocol stays unchanged. Reserved or conflicting ports are reported and skipped, and the other ports are still added. The config is saved and the service restarted once per list.
 
 `new`, `edit` and `delete` save the config and restart the service when it is installed.
 On the foreign server the relay re-registers its inbounds on the Iran server immediately after restart.
@@ -217,5 +224,5 @@ cargo test --locked               # unit tests + tests/e2e.rs (real binary, IPv6
 bash tests/smoke.sh               # Linux smoke test with a fake panel (used by "Deploy Smoke Tests")
 ```
 
-Release assets (`v1.0.1`): `tunnel-1.0.1-x86_64-unknown-linux-gnu.tar.gz`, `tunnel-1.0.1-aarch64-unknown-linux-gnu.tar.gz`, `tunnel-1.0.1-checksums.txt`.
+Release assets (`v1.0.2`): `tunnel-1.0.2-x86_64-unknown-linux-gnu.tar.gz`, `tunnel-1.0.2-aarch64-unknown-linux-gnu.tar.gz`, `tunnel-1.0.2-checksums.txt`.
 The `Release` workflow builds them; `Deploy Smoke Tests` runs unit tests, the installer check on Linux and the IPv6 smoke test on every push to `main`.

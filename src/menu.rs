@@ -1,7 +1,7 @@
 //! Interactive menu. Shown after install, and again with `sudo tunnel`.
 
 use crate::commands::{self, prompt, prompt_bool, prompt_choice, prompt_int};
-use crate::config::{Config, PROTOS};
+use crate::config::{self, Config, PROTOS};
 use crate::service;
 use crate::tune;
 use crate::{ConnectArgs, ListArgs, LogsArgs, StatusArgs, UninstallArgs, UpdateArgs};
@@ -10,13 +10,48 @@ fn pause_hint() {}
 
 fn menu_new(cfg: &mut Config) {
     println!();
-    let local = match prompt_int("Panel port on the foreign server (the inbound port)", 443) {
+    let raw_ports = match prompt(
+        "Ports (one port, or comma-separated; each port uses the same port on both servers)",
+        "443",
+    ) {
         Ok(value) => value,
         Err(e) => {
             println!("  {}", e);
             return;
         }
     };
+    let ports = match config::parse_ports(&raw_ports) {
+        Ok(ports) => ports,
+        Err(e) => {
+            println!("  {}", e);
+            return;
+        }
+    };
+    let is_list = raw_ports.contains(',') || raw_ports.split_whitespace().count() > 1;
+    if is_list || ports.len() > 1 {
+        let proto = match prompt_choice("Protocol", &PROTOS, "both") {
+            Ok(value) => value,
+            Err(e) => {
+                println!("  {}", e);
+                return;
+            }
+        };
+        match cfg.add_batch(&ports, &proto) {
+            Ok(outcomes) => {
+                let (added, updated, _unchanged, _failed) = commands::report_batch(cfg, &outcomes);
+                if added + updated == 0 {
+                    println!("  Nothing changed.");
+                    return;
+                }
+                if let Err(e) = commands::reload(cfg, true) {
+                    println!("  {}", e);
+                }
+            }
+            Err(e) => println!("  {}", e),
+        }
+        return;
+    }
+    let local = ports[0];
     let remote = match prompt_int("Public port on the Iran server", local) {
         Ok(value) => value,
         Err(e) => {
@@ -38,6 +73,39 @@ fn menu_new(cfg: &mut Config) {
             return;
         }
     };
+    // A same-port tunnel that already exists: add the other protocol instead of failing.
+    if local == remote {
+        if let Some(old) = cfg
+            .tunnels
+            .iter()
+            .find(|t| t.local_port == local && t.remote_port == remote)
+            .cloned()
+        {
+            if old.proto == "both" || old.proto == proto {
+                println!(
+                    "Tunnel '{}' already has port {}/{} (no change).",
+                    old.name, remote, old.proto
+                );
+                return;
+            }
+            let tunnel = match cfg.edit_tunnel(&old.name, None, None, None, Some("both")) {
+                Ok(tunnel) => tunnel,
+                Err(e) => {
+                    println!("  {}", e);
+                    return;
+                }
+            };
+            if let Err(e) = commands::reload(cfg, true) {
+                println!("  {}", e);
+                return;
+            }
+            println!(
+                "Tunnel '{}' updated: public {}/{} -> panel 127.0.0.1:{}.",
+                tunnel.name, tunnel.remote_port, tunnel.proto, tunnel.local_port
+            );
+            return;
+        }
+    }
     let tunnel = match cfg.add_tunnel(local, Some(remote), &proto, Some(&name)) {
         Ok(tunnel) => tunnel,
         Err(e) => {

@@ -10,7 +10,7 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
-  VERSION: v1.0.1
+  VERSION: v1.0.2
 
 jobs:
   unit:
@@ -96,7 +96,7 @@ jobs:
           import json
           data = json.load(open("/tmp/status.json"))
           assert data["role"] == "iran", data
-          assert data["version"] == "1.0.1", data
+          assert data["version"] == "1.0.2", data
           assert data["public_addr"] == "2001:db8::1", data
           print("status ok")
           PY
@@ -111,6 +111,31 @@ jobs:
           sudo tunnel setting --tunnel-port 7443
           sudo grep -q 'tunnel_port = 7443' /etc/tunnel/config.toml
           echo "commands ok"
+      - name: Bulk tunnels (same port both servers) and menu bulk add
+        run: |
+          set -euo pipefail
+          sudo tunnel new --ports 8443,2053,2083 --proto tcp | tee /tmp/bulk1.out
+          grep -q 'Batch result: 3 added, 0 updated, 0 unchanged, 0 failed.' /tmp/bulk1.out
+          sudo tunnel new --ports 8443,2053 --proto udp | tee /tmp/bulk2.out
+          grep -q 'Batch result: 0 added, 2 updated, 0 unchanged, 0 failed.' /tmp/bulk2.out
+          printf '2\n9443,9444\ntcp\n2\n9443,9444\nudp\n0\n' | sudo tunnel > /tmp/menu-bulk.out 2>&1
+          cat /tmp/menu-bulk.out
+          grep -q "Added tunnel 'vpn-9443': public 9443/tcp" /tmp/menu-bulk.out
+          grep -q "Added tunnel 'vpn-9444': public 9444/tcp" /tmp/menu-bulk.out
+          grep -q "Updated tunnel 'vpn-9443' to both" /tmp/menu-bulk.out
+          grep -q "Batch result: 0 added, 2 updated, 0 unchanged, 0 failed." /tmp/menu-bulk.out
+          sudo tunnel list --json > /tmp/bulk-list.json
+          python3 - <<'PY'
+          import json
+          data = json.load(open("/tmp/bulk-list.json"))
+          tunnels = {t["name"]: t for t in data["tunnels"]}
+          for name, proto in [("vpn-8443", "both"), ("vpn-2053", "both"), ("vpn-2083", "tcp"), ("vpn-9443", "both"), ("vpn-9444", "both")]:
+              assert name in tunnels, sorted(tunnels)
+              tunnel = tunnels[name]
+              assert tunnel["proto"] == proto, tunnel
+              assert tunnel["local_port"] == tunnel["remote_port"], tunnel
+          print("bulk tunnels ok:", sorted(tunnels))
+          PY
       - name: Network tuning apply, show and rollback
         run: |
           set -euo pipefail

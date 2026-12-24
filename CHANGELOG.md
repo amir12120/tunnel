@@ -1,5 +1,15 @@
 # Changelog
 
+## v1.0.2
+
+* Menu option 2 (New tunnel) now accepts one port or a comma-separated list of ports, for example `443,8443,2053`.
+* Each port in the list becomes a separate tunnel named `vpn-<port>`, with the same port on the foreign panel and on the Iran server. You choose `tcp`, `udp` or `both` once for the whole list.
+* Add the TCP ports in one entry, then the UDP ports in a second entry: a port that already exists with the other protocol becomes `both`. A port that already covers the protocol is left unchanged and reported.
+* Reserved ports (`tunnel_port`, API port) or ports used by another tunnel are reported and skipped. The other ports in the list are still added.
+* The config is saved and the service restarted once per list, not once per port.
+* New CLI: `tunnel new --ports 443,8443,2053 --proto both` (same logic as the menu).
+* Tests: unit tests for the port list and merge logic, a menu end-to-end test, a smoke test that uses bulk tunnels live, and an install-job check.
+
 ## v1.0.1
 
 * Menu: Start, Stop, Restart, Update and Uninstall no longer close the menu when the service is not installed or the shell is not root. They print what to do instead.

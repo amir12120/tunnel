@@ -115,6 +115,10 @@ pub struct ConnectArgs {
 
 #[derive(Args, Debug, Clone)]
 pub struct NewArgs {
+    /// Comma-separated ports: each port becomes a tunnel named vpn-<port> with
+    /// the same port on both servers
+    #[arg(long)]
+    pub ports: Option<String>,
     /// Tunnel name (default vpn-<remote>)
     #[arg(long)]
     pub name: Option<String>,

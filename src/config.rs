@@ -95,6 +95,54 @@ pub struct ProxyDef {
     pub remote_port: u16,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BatchKind {
+    Added,
+    Updated,
+    Unchanged,
+    Failed,
+}
+
+/// Result for one port of a comma-separated port list (`--ports` or menu option 2).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BatchOutcome {
+    pub port: u16,
+    pub kind: BatchKind,
+    pub name: String,
+    pub proto: String,
+    pub message: String,
+}
+
+/// Parse a comma-separated (or space-separated) port list. Duplicates are removed.
+pub fn parse_ports(input: &str) -> Result<Vec<u16>, String> {
+    let mut out: Vec<u16> = Vec::new();
+    for raw in input.split(|c: char| c == ',' || c.is_whitespace()) {
+        let token = raw.trim();
+        if token.is_empty() {
+            continue;
+        }
+        let port: u16 = token.parse().map_err(|_| {
+            format!(
+                "'{}' is not a valid port. Use numbers 1-65535 separated by commas.",
+                token
+            )
+        })?;
+        if port == 0 {
+            return Err("ports must be in range 1-65535".into());
+        }
+        if !out.contains(&port) {
+            out.push(port);
+        }
+    }
+    if out.is_empty() {
+        return Err(
+            "no ports given. Enter one port or a comma-separated list, for example: 443,8443,2053"
+                .into(),
+        );
+    }
+    Ok(out)
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PairData {
     pub v: u32,
@@ -255,8 +303,8 @@ impl Config {
         Ok(())
     }
 
-    pub fn add_tunnel(
-        &mut self,
+    fn prepare_tunnel(
+        &self,
         local: u16,
         remote: Option<u16>,
         proto: &str,
@@ -274,16 +322,106 @@ impl Config {
             raw_name
         };
         self.check_tunnel(&name, local, remote, &proto, None)?;
-        let tunnel = Tunnel {
+        Ok(Tunnel {
             name,
             local_port: local,
             remote_port: remote,
             proto,
-        };
-        self.tunnels.push(tunnel.clone());
+        })
+    }
+
+    fn sort_tunnels(&mut self) {
         self.tunnels
             .sort_by(|a, b| (a.remote_port, &a.name).cmp(&(b.remote_port, &b.name)));
+    }
+
+    pub fn add_tunnel(
+        &mut self,
+        local: u16,
+        remote: Option<u16>,
+        proto: &str,
+        name: Option<&str>,
+    ) -> Result<Tunnel, String> {
+        let tunnel = self.prepare_tunnel(local, remote, proto, name)?;
+        self.tunnels.push(tunnel.clone());
+        self.sort_tunnels();
         Ok(tunnel)
+    }
+
+    /// Add many ports at once. Each port is a separate tunnel named `vpn-<port>`
+    /// with the same port on both servers. If a tunnel already exists for that
+    /// port with the other protocol, it becomes `both`; otherwise it is left
+    /// unchanged. Conflicting ports are reported and skipped.
+    pub fn add_batch(&mut self, ports: &[u16], proto: &str) -> Result<Vec<BatchOutcome>, String> {
+        let proto = proto.to_lowercase();
+        if !PROTOS.contains(&proto.as_str()) {
+            return Err(format!("proto must be one of: {}", PROTOS.join(", ")));
+        }
+        let mut outcomes = Vec::with_capacity(ports.len());
+        let mut changed = false;
+        for &port in ports {
+            let existing = self
+                .tunnels
+                .iter()
+                .find(|t| t.remote_port == port && t.local_port == port)
+                .cloned();
+            if let Some(old) = existing {
+                if old.proto == "both" || old.proto == proto {
+                    outcomes.push(BatchOutcome {
+                        port,
+                        kind: BatchKind::Unchanged,
+                        name: old.name,
+                        proto: old.proto,
+                        message: String::new(),
+                    });
+                    continue;
+                }
+                match self.edit_tunnel(&old.name, None, None, None, Some("both")) {
+                    Ok(tunnel) => {
+                        changed = true;
+                        outcomes.push(BatchOutcome {
+                            port,
+                            kind: BatchKind::Updated,
+                            name: tunnel.name,
+                            proto: tunnel.proto,
+                            message: String::new(),
+                        });
+                    }
+                    Err(e) => outcomes.push(BatchOutcome {
+                        port,
+                        kind: BatchKind::Failed,
+                        name: old.name,
+                        proto: old.proto,
+                        message: e,
+                    }),
+                }
+                continue;
+            }
+            match self.prepare_tunnel(port, Some(port), &proto, None) {
+                Ok(tunnel) => {
+                    self.tunnels.push(tunnel.clone());
+                    changed = true;
+                    outcomes.push(BatchOutcome {
+                        port,
+                        kind: BatchKind::Added,
+                        name: tunnel.name,
+                        proto: tunnel.proto,
+                        message: String::new(),
+                    });
+                }
+                Err(e) => outcomes.push(BatchOutcome {
+                    port,
+                    kind: BatchKind::Failed,
+                    name: format!("vpn-{}", port),
+                    proto: proto.clone(),
+                    message: e,
+                }),
+            }
+        }
+        if changed {
+            self.sort_tunnels();
+        }
+        Ok(outcomes)
     }
 
     pub fn edit_tunnel(
@@ -314,8 +452,7 @@ impl Config {
         };
         self.tunnels.retain(|t| t.name != old.name);
         self.tunnels.push(tunnel.clone());
-        self.tunnels
-            .sort_by(|a, b| (a.remote_port, &a.name).cmp(&(b.remote_port, &b.name)));
+        self.sort_tunnels();
         Ok(tunnel)
     }
 
@@ -569,6 +706,72 @@ mod tests {
         assert_eq!(cfg.tunnels.len(), 300);
         assert_eq!(cfg.expected_proxies().len(), 600);
         assert_eq!(cfg.validate(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn parse_ports_list() {
+        assert_eq!(parse_ports("443, 8443,2053").unwrap(), vec![443, 8443, 2053]);
+        assert_eq!(parse_ports("443 8443 443").unwrap(), vec![443, 8443]);
+        assert_eq!(parse_ports("443,").unwrap(), vec![443]);
+        assert!(parse_ports("").is_err());
+        assert!(parse_ports("443,abc").is_err());
+        assert!(parse_ports("0").is_err());
+        assert!(parse_ports("70000").is_err());
+    }
+
+    #[test]
+    fn add_batch_same_port_and_merge_protocols() {
+        let mut cfg = sample("foreign");
+        let tcp = cfg.add_batch(&[443, 8443, 2053], "tcp").unwrap();
+        assert_eq!(tcp.iter().filter(|o| o.kind == BatchKind::Added).count(), 3);
+        for tunnel in &cfg.tunnels {
+            assert_eq!(tunnel.local_port, tunnel.remote_port);
+            assert_eq!(tunnel.name, format!("vpn-{}", tunnel.remote_port));
+            assert_eq!(tunnel.proto, "tcp");
+        }
+        assert_eq!(cfg.validate(), Vec::<String>::new());
+        let udp = cfg.add_batch(&[443, 8443], "udp").unwrap();
+        assert_eq!(udp.iter().filter(|o| o.kind == BatchKind::Updated).count(), 2);
+        assert_eq!(cfg.find_tunnel("vpn-443").unwrap().proto, "both");
+        assert_eq!(cfg.find_tunnel("vpn-8443").unwrap().proto, "both");
+        assert_eq!(cfg.find_tunnel("vpn-2053").unwrap().proto, "tcp");
+        let both = cfg.add_batch(&[8443, 2083], "both").unwrap();
+        assert_eq!(both.iter().filter(|o| o.kind == BatchKind::Unchanged).count(), 1);
+        assert_eq!(both.iter().filter(|o| o.kind == BatchKind::Added).count(), 1);
+        assert_eq!(cfg.find_tunnel("vpn-2083").unwrap().proto, "both");
+        assert_eq!(cfg.tunnels.len(), 4);
+        assert_eq!(cfg.expected_proxies().len(), 7);
+        assert_eq!(cfg.validate(), Vec::<String>::new());
+        assert!(cfg.add_batch(&[443], "sctp").is_err());
+    }
+
+    #[test]
+    fn add_batch_reports_conflicts_and_keeps_the_rest() {
+        let mut cfg = sample("foreign");
+        let api = cfg.api_port();
+        let outcomes = cfg.add_batch(&[443, 7000, api, 8443], "both").unwrap();
+        assert_eq!(outcomes.iter().filter(|o| o.kind == BatchKind::Added).count(), 2);
+        assert_eq!(outcomes.iter().filter(|o| o.kind == BatchKind::Failed).count(), 2);
+        assert!(cfg.find_tunnel("vpn-443").is_some());
+        assert!(cfg.find_tunnel("vpn-8443").is_some());
+        assert!(cfg.find_tunnel("vpn-7000").is_none());
+
+        // An existing tunnel on the port with another name gets the new protocol.
+        let mut cfg = sample("foreign");
+        cfg.add_tunnel(443, Some(443), "tcp", Some("vless")).unwrap();
+        let outcomes = cfg.add_batch(&[443], "udp").unwrap();
+        assert_eq!(outcomes[0].kind, BatchKind::Updated);
+        assert_eq!(outcomes[0].name, "vless");
+        assert_eq!(cfg.find_tunnel("vless").unwrap().proto, "both");
+        assert_eq!(cfg.tunnels.len(), 1);
+
+        // The same name on other ports is a conflict, not a silent overwrite.
+        let mut cfg = sample("foreign");
+        cfg.add_tunnel(5000, Some(5000), "tcp", Some("vpn-443")).unwrap();
+        let outcomes = cfg.add_batch(&[443], "both").unwrap();
+        assert_eq!(outcomes[0].kind, BatchKind::Failed);
+        assert!(outcomes[0].message.contains("already exists"), "{}", outcomes[0].message);
+        assert!(cfg.find_tunnel("vpn-443").is_some());
     }
 
     #[test]
