@@ -33,18 +33,22 @@ User --TCP/UDP--> Iran entry server (:public_port, IPv6 listener)
 On each Linux server (amd64 or arm64), as root:
 
 ```bash
-sudo bash <(curl -fsSL https://raw.githubusercontent.com/amir12120/tunnel/main/install.sh)
+curl -fsSL https://raw.githubusercontent.com/amir12120/tunnel/main/install.sh | sudo bash
 ```
 
-The installer first checks the system and prerequisites. If a required tool is missing (`curl`, `tar`, `gzip`, `sha256sum`, `awk`, `sed`, `grep`, `ip`, `ping`, `sysctl`, `modprobe`, `ss`), it installs it with the server's package manager (`apt`, `dnf`, `yum`, `apk`, `zypper` or `pacman`) before anything else. It also checks IPv6 and stops with a clear message when IPv6 is disabled.
+Do not use `sudo bash <(curl ...)`. `sudo` closes the file descriptor of the process substitution, so bash fails with `/dev/fd/63: No such file or directory` and curl fails with error 23.
+
+The installer first checks the system and prerequisites. If a required tool is missing (`curl`, `tar`, `gzip`, `sha256sum`, `awk`, `sed`, `grep`, `ip`, `ping`, `sysctl`, `modprobe`, `ss`), it installs it with the server's package manager (`apt`, `dnf`, `yum`, `apk`, `zypper` or `pacman`) before anything else. It also checks IPv6 and shows a warning when IPv6 is disabled.
 Then it downloads the release binary, verifies its checksum, installs it, shows the BBR/BBRv3 check, configures the server and opens the menu.
 If stdin is a pipe, the questions use `/dev/tty`.
 
 ### Iran entry server
 
 ```bash
-sudo bash install.sh --role iran --public-addr 2001:db8::1 --tunnel-port 7000
+curl -fsSL https://raw.githubusercontent.com/amir12120/tunnel/main/install.sh | sudo bash -s -- --role iran --public-addr 2001:db8::1 --tunnel-port 7000
 ```
+
+If you downloaded `install.sh` to a file, use `sudo bash install.sh --role iran ...` with the same options.
 
 * `--public-addr`: public IPv6 address of this server (put in the pairing code).
 * `--tunnel-port`: port the foreign server connects to (default `7000`).
@@ -54,7 +58,7 @@ Then copy the pairing code: `sudo tunnel pair` (or menu option 11).
 ### Foreign panel server
 
 ```bash
-sudo bash install.sh --role foreign --pair 'tunnel://...'
+curl -fsSL https://raw.githubusercontent.com/amir12120/tunnel/main/install.sh | sudo bash -s -- --role foreign --pair 'tunnel://...'
 ```
 
 or later: `sudo tunnel connect 'tunnel://...'`.

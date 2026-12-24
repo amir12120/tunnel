@@ -33,18 +33,22 @@
 روی هر سرور لینوکس (amd64 یا arm64)، با کاربر root:
 
 ```bash
-sudo bash <(curl -fsSL https://raw.githubusercontent.com/amir12120/tunnel/main/install.sh)
+curl -fsSL https://raw.githubusercontent.com/amir12120/tunnel/main/install.sh | sudo bash
 ```
 
-نصب‌کننده اول سیستم و پیش‌نیازها را بررسی می‌کند. اگر ابزاری لازم نصب نباشد (`curl`، `tar`، `gzip`، `sha256sum`، `awk`، `sed`، `grep`، `ip`، `ping`، `sysctl`، `modprobe`، `ss`)، آن را با مدیر بسته سرور (`apt`، `dnf`، `yum`، `apk`، `zypper` یا `pacman`) قبل از هر کار دیگری نصب می‌کند. IPv6 را هم بررسی می‌کند و اگر غیرفعال باشد با پیام روشن متوقف می‌شود.
+از `sudo bash <(curl ...)` استفاده نکنید. `sudo` توصیفگر فایل مربوط به process substitution را می‌بندد، برای همین bash خطای `/dev/fd/63: No such file or directory` و curl خطای 23 می‌دهد.
+
+نصب‌کننده اول سیستم و پیش‌نیازها را بررسی می‌کند. اگر ابزاری لازم نصب نباشد (`curl`، `tar`، `gzip`، `sha256sum`، `awk`، `sed`، `grep`، `ip`، `ping`، `sysctl`، `modprobe`، `ss`)، آن را با مدیر بسته سرور (`apt`، `dnf`، `yum`، `apk`، `zypper` یا `pacman`) قبل از هر کار دیگری نصب می‌کند. IPv6 را هم بررسی می‌کند و اگر غیرفعال باشد هشدار می‌دهد.
 بعد باینری نسخه را دانلود و checksum آن را بررسی می‌کند، نصب می‌کند، نتیجه بررسی BBR/BBRv3 را نشان می‌دهد، سرور را تنظیم می‌کند و منو را باز می‌کند.
 اگر stdin پایپ باشد، سوال‌ها از `/dev/tty` خوانده می‌شوند.
 
 ### سرور ایران
 
 ```bash
-sudo bash install.sh --role iran --public-addr 2001:db8::1 --tunnel-port 7000
+curl -fsSL https://raw.githubusercontent.com/amir12120/tunnel/main/install.sh | sudo bash -s -- --role iran --public-addr 2001:db8::1 --tunnel-port 7000
 ```
+
+اگر فایل `install.sh` را ذخیره کرده‌اید، با همان گزینه‌ها `sudo bash install.sh --role iran ...` را اجرا کنید.
 
 * `--public-addr`: آدرس IPv6 عمومی این سرور (در کد جفت‌سازی قرار می‌گیرد).
 * `--tunnel-port`: پورتی که سرور خارج به آن وصل می‌شود (پیش‌فرض `7000`).
@@ -54,7 +58,7 @@ sudo bash install.sh --role iran --public-addr 2001:db8::1 --tunnel-port 7000
 ### سرور خارج
 
 ```bash
-sudo bash install.sh --role foreign --pair 'tunnel://...'
+curl -fsSL https://raw.githubusercontent.com/amir12120/tunnel/main/install.sh | sudo bash -s -- --role foreign --pair 'tunnel://...'
 ```
 
 یا بعداً: `sudo tunnel connect 'tunnel://...'`.
