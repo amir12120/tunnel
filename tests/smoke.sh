@@ -354,6 +354,56 @@ restart_relay
 wait_closed ::1 18080 30 || fail "deleted tunnel port 18080 stayed open"
 check_tcp ::1 18094 || fail "tunnel stopped working after delete"
 
+log "check the menu: status, list, logs, tuning, config"
+printf '1\n5\n9\n12\nverify\n12\nshow\n12\non\n12\noff\n12\ninterval\n30\n12\nbbr\nn\n12\nbbr\ny\n12\nmtu\ny\n12\nnow\n12\nrollback\n13\n0\n' \
+  | foreign >"$WORK/menu.out" 2>&1 || fail "menu options"
+for want in \
+  'TUNNEL' \
+  'dual-18090' \
+  'tunnel.log' \
+  'BBR in this kernel:' \
+  'No tuning report yet' \
+  'Hourly tuning is on.' \
+  'Hourly tuning is off.' \
+  'Tuning runs every 30 minutes.' \
+  'BBR is off.' \
+  'BBR is on.' \
+  'MTU probing is on.' \
+  'Run tuning with sudo: sudo tunnel tune --apply' \
+  'Run rollback with sudo: sudo tunnel tune --rollback' \
+  'Token length:'
+  do
+  grep -q "$want" "$WORK/menu.out" || { cat "$WORK/menu.out"; fail "menu output is missing: $want"; }
+done
+printf '6\n7\n8\n14\n15\n0\n' | foreign >"$WORK/menu-guards.out" 2>&1 || fail "menu guards"
+for want in \
+  'Tunnel service is not installed' \
+  'Run update with sudo: sudo tunnel update' \
+  'Run uninstall with sudo: sudo tunnel uninstall'
+do
+  grep -q "$want" "$WORK/menu-guards.out" || { cat "$WORK/menu-guards.out"; fail "menu guard is missing: $want"; }
+done
+
+log "add a tunnel from the menu and use it through the tunnel"
+printf '2\n18180\n18096\nmenu-add\ntcp\n0\n' | foreign >"$WORK/menu-new.out" 2>&1 || fail "menu new"
+grep -q "Tunnel 'menu-add' added" "$WORK/menu-new.out" || { cat "$WORK/menu-new.out"; fail "menu new message"; }
+restart_relay
+wait_tcp ::1 18096 60 || fail "menu tunnel port 18096 did not open"
+check_http "http://[::1]:18096/" 30 || fail "HTTP through the menu tunnel"
+
+printf '3\nmenu-add\nmenu-edit\n18190\n18098\nboth\n0\n' | foreign >"$WORK/menu-edit.out" 2>&1 || fail "menu edit"
+grep -q "Tunnel 'menu-edit' updated" "$WORK/menu-edit.out" || { cat "$WORK/menu-edit.out"; fail "menu edit message"; }
+restart_relay
+wait_tcp ::1 18098 60 || fail "menu edited port 18098 did not open"
+wait_closed ::1 18096 30 || fail "menu old port 18096 stayed open"
+check_tcp ::1 18098 || fail "TCP on the menu tunnel"
+check_udp ::1 18098 || fail "UDP on the menu tunnel"
+
+printf '4\nmenu-edit\ny\n0\n' | foreign >"$WORK/menu-del.out" 2>&1 || fail "menu delete"
+grep -q "Tunnel 'menu-edit' deleted" "$WORK/menu-del.out" || { cat "$WORK/menu-del.out"; fail "menu delete message"; }
+restart_relay
+wait_closed ::1 18098 30 || fail "menu deleted port 18098 stayed open"
+
 log "stop the relay and confirm the public port closes"
 stop_relay
 wait_closed ::1 18094 30 || fail "public port stayed open after the relay stopped"

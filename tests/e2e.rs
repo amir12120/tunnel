@@ -513,7 +513,34 @@ fn pipe_cmd(root: &Path, args: &[&str], input: &str) -> String {
 }
 
 fn pipe_menu(root: &Path, input: &str) -> String {
-    pipe_cmd(root, &[], input)
+    let mut cmd = Command::new(bin());
+    apply_env(&mut cmd, root);
+    cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = cmd.spawn().expect("spawn tunnel");
+    child
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(input.as_bytes())
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+    assert!(
+        out.status.success(),
+        "tunnel menu failed with {:?}\nstdout:\n{}\nstderr:\n{}",
+        out.status.code(),
+        stdout,
+        String::from_utf8_lossy(&out.stderr)
+    );
+    stdout
+}
+
+fn is_root() -> bool {
+    Command::new("id")
+        .arg("-u")
+        .output()
+        .map(|out| String::from_utf8_lossy(&out.stdout).trim() == "0")
+        .unwrap_or(false)
 }
 
 #[test]
@@ -588,6 +615,65 @@ fn menu_lists_options_and_manages_tunnels() {
     // Unknown option is reported and the menu keeps working.
     let out = pipe_menu(&foreign, "99\n0\n");
     assert!(out.contains("Unknown option"), "{}", out);
+
+    // Option 1 status, option 5 list, option 9 logs and option 13 config view.
+    let out = pipe_menu(&foreign, "1\n5\n9\n13\n0\n");
+    assert!(out.contains("Foreign panel server"), "{}", out);
+    assert!(out.contains("not connected"), "{}", out);
+    assert!(out.contains("No tunnels yet"), "{}", out);
+    assert!(out.contains("Token length:"), "{}", out);
+
+    // Option 11 on the Iran server prints the pairing code.
+    let out = pipe_menu(&iran, "11\n0\n");
+    let pair_now = out
+        .lines()
+        .find(|line| line.starts_with("tunnel://"))
+        .unwrap_or_else(|| panic!("no pairing code in:\n{}", out))
+        .trim()
+        .to_string();
+
+    // Option 11 on the foreign server connects with that pairing code.
+    let out = pipe_menu(&foreign, &format!("11\n{}\n0\n", pair_now));
+    assert!(out.contains("Connected to the Iran server"), "{}", out);
+    let cfg = std::fs::read_to_string(foreign.join("etc").join("config.toml")).unwrap();
+    assert!(cfg.contains("foreign_addr = \"2001:db8::1\""), "{}", cfg);
+    assert!(cfg.contains("tunnel_port = 7000"), "{}", cfg);
+
+    // Option 12: every network tuning action.
+    let out = pipe_menu(
+        &foreign,
+        "12\nverify\n12\nshow\n12\non\n12\noff\n12\ninterval\n30\n12\nbbr\nn\n12\nbbr\ny\n12\nmtu\nn\n12\nmtu\ny\n0\n",
+    );
+    assert!(out.contains("kernel:"), "{}", out);
+    assert!(out.contains("result:"), "{}", out);
+    assert!(out.contains("No tuning report yet"), "{}", out);
+    assert!(out.contains("Hourly tuning is on."), "{}", out);
+    assert!(out.contains("Hourly tuning is off."), "{}", out);
+    assert!(out.contains("Tuning runs every 30 minutes."), "{}", out);
+    assert!(out.contains("BBR is off."), "{}", out);
+    assert!(out.contains("BBR is on."), "{}", out);
+    assert!(out.contains("MTU probing is off."), "{}", out);
+    assert!(out.contains("MTU probing is on."), "{}", out);
+    let cfg = std::fs::read_to_string(foreign.join("etc").join("config.toml")).unwrap();
+    assert!(cfg.contains("enabled = true"), "{}", cfg);
+    assert!(cfg.contains("interval_min = 30"), "{}", cfg);
+    assert!(cfg.contains("bbr = true"), "{}", cfg);
+    assert!(cfg.contains("mtu_auto = true"), "{}", cfg);
+
+    // Options 6, 7 and 8 explain that the service is not installed, and the menu stays open.
+    if !Path::new("/etc/systemd/system/tunnel.service").exists() {
+        let out = pipe_menu(&foreign, "6\n7\n8\n0\n");
+        assert!(out.contains("Tunnel service is not installed"), "{}", out);
+    }
+
+    // Tune now/rollback, update and uninstall need root: they answer without closing the menu.
+    if !is_root() {
+        let out = pipe_menu(&foreign, "12\nnow\n12\nrollback\n14\n15\n0\n");
+        assert!(out.contains("Run tuning with sudo: sudo tunnel tune --apply"), "{}", out);
+        assert!(out.contains("Run rollback with sudo: sudo tunnel tune --rollback"), "{}", out);
+        assert!(out.contains("Run update with sudo: sudo tunnel update"), "{}", out);
+        assert!(out.contains("Run uninstall with sudo: sudo tunnel uninstall"), "{}", out);
+    }
 }
 
 #[test]

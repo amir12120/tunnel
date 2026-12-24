@@ -10,7 +10,7 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
-  VERSION: v1.0.0
+  VERSION: v1.0.1
 
 jobs:
   unit:
@@ -96,7 +96,7 @@ jobs:
           import json
           data = json.load(open("/tmp/status.json"))
           assert data["role"] == "iran", data
-          assert data["version"] == "1.0.0", data
+          assert data["version"] == "1.0.1", data
           assert data["public_addr"] == "2001:db8::1", data
           print("status ok")
           PY
@@ -111,10 +111,60 @@ jobs:
           sudo tunnel setting --tunnel-port 7443
           sudo grep -q 'tunnel_port = 7443' /etc/tunnel/config.toml
           echo "commands ok"
-      - name: Uninstall
+      - name: Network tuning apply, show and rollback
         run: |
           set -euo pipefail
-          sudo tunnel uninstall --yes
+          sudo tunnel tune --apply > /tmp/tune-apply.txt || true
+          cat /tmp/tune-apply.txt
+          grep -q '^tuning run at' /tmp/tune-apply.txt
+          sudo tunnel tune --show | tee /tmp/tune-show.txt
+          grep -q '^tuning run at' /tmp/tune-show.txt
+          sudo tunnel tune --rollback | tee /tmp/tune-rollback.txt
+          grep -q 'restored:' /tmp/tune-rollback.txt
+          sudo tunnel tune --verify | tee /tmp/bbr-confirm.txt
+          grep -q '^kernel:' /tmp/bbr-confirm.txt
+      - name: Interactive menu (all non-destructive options)
+        run: |
+          set -euo pipefail
+          printf '1\n5\n13\n11\n12\nverify\n12\nshow\n12\non\n12\noff\n12\ninterval\n30\n12\nbbr\nn\n12\nbbr\ny\n12\nmtu\nn\n12\nmtu\ny\n6\n7\n8\n0\n' \
+            | sudo tunnel > /tmp/menu.out 2>&1
+          cat /tmp/menu.out
+          for want in 'Iran entry server' 'vless' 'tunnel://' 'kernel:' 'result:' 'Hourly tuning is on.' \
+            'Hourly tuning is off.' 'Tuning runs every 30 minutes.' 'BBR is off.' 'BBR is on.' \
+            'MTU probing is off.' 'MTU probing is on.' 'Token length:' 'Tunnel service is not installed'; do
+            grep -q "$want" /tmp/menu.out || { echo "missing menu output: $want"; exit 1; }
+          done
+          sudo grep -q 'interval_min = 30' /etc/tunnel/config.toml
+          echo "menu ok"
+      - name: Update through the menu with a local release (fake curl)
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/fakebin /tmp/fake-pkg
+          cp target/release/tunnel /tmp/fake-pkg/tunnel
+          cat > /tmp/fakebin/curl <<'EOF'
+          #!/bin/sh
+          out=""
+          prev=""
+          for arg in "$@"; do
+            if [ "$prev" = "-o" ]; then out="$arg"; fi
+            prev="$arg"
+          done
+          case "$*" in
+            *api.github.com*) printf '{"tag_name":"v9.9.9"}\n' ;;
+            *) [ -n "$out" ] || exit 2; tar -czf "$out" -C /tmp/fake-pkg tunnel ;;
+          esac
+          EOF
+          chmod +x /tmp/fakebin/curl
+          printf '14\n0\n' | sudo env "PATH=/tmp/fakebin:$PATH" tunnel > /tmp/update.out 2>&1
+          cat /tmp/update.out
+          grep -q 'Updated to v9.9.9.' /tmp/update.out
+          tunnel --version
+      - name: Uninstall from the menu
+        run: |
+          set -euo pipefail
+          printf '15\ny\n0\n' | sudo tunnel > /tmp/uninstall.out 2>&1
+          cat /tmp/uninstall.out
+          grep -q 'Tunnel removed' /tmp/uninstall.out
           test ! -e /etc/tunnel/config.toml
           test ! -e /usr/local/bin/tunnel
           test ! -e /tmp/tn-install/bin/tunnel

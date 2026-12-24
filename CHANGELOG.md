@@ -1,5 +1,13 @@
 # Changelog
 
+## v1.0.1
+
+* Menu: Start, Stop, Restart, Update and Uninstall no longer close the menu when the service is not installed or the shell is not root. They print what to do instead.
+* Menu: Status before setup prints a short hint and keeps the menu open.
+* Menu tests: end-to-end and smoke tests now use every menu option: status, new/edit/delete/list tunnel, start/stop/restart guard, logs, settings, pairing code, connect, all network tuning actions, config view, update from a local release and uninstall.
+* Install docs (English and Persian): use `curl -fsSL ... | sudo bash` instead of `sudo bash <(curl ...)`. `sudo` closes the process substitution file and fails with `/dev/fd/63: No such file or directory` and curl error 23.
+* Installer: the IPv6 check only warns when IPv6 is off, and the README now says so.
+
 ## v1.0.0
 
 First release of Tunnel, written from scratch in Rust with Tokio as one binary.

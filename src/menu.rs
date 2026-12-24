@@ -344,7 +344,11 @@ pub fn menu() -> i32 {
         match choice.as_str() {
             "0" | "q" | "exit" => return 0,
             "1" => {
-                commands::cmd_status(&StatusArgs { json: false });
+                if cfg.role.is_empty() {
+                    println!("  Run setup first.");
+                } else {
+                    commands::cmd_status(&StatusArgs { json: false });
+                }
             }
             "2" => menu_new(&mut cfg),
             "3" => menu_edit(&mut cfg),
@@ -352,14 +356,17 @@ pub fn menu() -> i32 {
             "5" => {
                 commands::cmd_list(&ListArgs { json: false });
             }
-            "6" => {
-                commands::cmd_start();
-            }
-            "7" => {
-                commands::cmd_stop();
-            }
-            "8" => {
-                commands::cmd_restart();
+            "6" | "7" | "8" => {
+                if !service::available() || !service::unit_path().exists() {
+                    println!("  Tunnel service is not installed (systemd unit not found).");
+                    println!("  Install it first, or run the tunnel in the foreground with: sudo tunnel run");
+                } else {
+                    match choice.as_str() {
+                        "6" => commands::cmd_start(),
+                        "7" => commands::cmd_stop(),
+                        _ => commands::cmd_restart(),
+                    };
+                }
             }
             "9" => {
                 commands::cmd_logs(&LogsArgs { lines: 40, follow: false });
@@ -380,10 +387,18 @@ pub fn menu() -> i32 {
             "12" => menu_tune(&mut cfg),
             "13" => show_config(&cfg),
             "14" => {
-                commands::cmd_update(&UpdateArgs { force: false });
+                if !crate::util::is_root() {
+                    println!("  Run update with sudo: sudo tunnel update");
+                } else {
+                    commands::cmd_update(&UpdateArgs { force: false });
+                }
             }
             "15" => {
-                commands::cmd_uninstall(&UninstallArgs { yes: false });
+                if !crate::util::is_root() {
+                    println!("  Run uninstall with sudo: sudo tunnel uninstall");
+                } else {
+                    commands::cmd_uninstall(&UninstallArgs { yes: false });
+                }
             }
             _ => println!("  Unknown option."),
         }
