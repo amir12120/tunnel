@@ -1,0 +1,5 @@
+/target/
+/dist/
+/release/
+*.tar.gz
+.DS_Store
