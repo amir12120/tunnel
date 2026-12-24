@@ -659,7 +659,8 @@ fn menu_lists_options_and_manages_tunnels() {
     assert!(out.contains("MTU probing is off."), "{}", out);
     assert!(out.contains("MTU probing is on."), "{}", out);
     let cfg = std::fs::read_to_string(foreign.join("etc").join("config.toml")).unwrap();
-    assert!(cfg.contains("enabled = true"), "{}", cfg);
+    // The last on/off action was "off".
+    assert!(cfg.contains("enabled = false"), "{}", cfg);
     assert!(cfg.contains("interval_min = 30"), "{}", cfg);
     assert!(cfg.contains("bbr = true"), "{}", cfg);
     assert!(cfg.contains("mtu_auto = true"), "{}", cfg);
