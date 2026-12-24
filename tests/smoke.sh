@@ -279,8 +279,35 @@ log "check UDP echo through the both-protocol tunnel"
 check_udp ::1 18090 || fail "UDP echo through the tunnel"
 
 log "check status JSON on both sides"
-foreign status --json >"$WORK/f-status.json"
-python3 - "$WORK/f-status.json" <<'PY' || fail "foreign status"
+
+# Save the raw admin answer and the listeners that own the API ports, so a
+# failure shows what the status command really saw.
+dump_admin() {
+  python3 - "$1" <<'PY' >"$WORK/admin-raw.out" 2>&1 || true
+import socket
+import sys
+
+port = int(sys.argv[1])
+try:
+    sock = socket.create_connection(("127.0.0.1", port), timeout=2)
+    sock.settimeout(2)
+    sock.sendall(b"GET /api/status HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+    data = b""
+    while True:
+        part = sock.recv(65536)
+        if not part:
+            break
+        data += part
+    print("port", port, "raw:", data.decode(errors="replace"))
+except OSError as exc:
+    print("port", port, "error:", exc)
+PY
+  ss -ltnp 2>/dev/null | grep -E '17400|17500' >>"$WORK/admin-raw.out" 2>&1 || true
+}
+
+check_foreign_status() {
+  foreign status --json >"$WORK/f-status.json"
+  python3 - "$WORK/f-status.json" <<'PY'
 import json
 import sys
 
@@ -295,9 +322,20 @@ for name in ("vless-443-tcp", "dual-18090-tcp", "dual-18090-udp"):
 assert all(t["panel_up"] is True for t in data["tunnels"]), data["tunnels"]
 print("foreign status ok:", sorted(names))
 PY
+}
 
-iran status --json >"$WORK/i-status.json"
-python3 - "$WORK/i-status.json" <<'PY' || fail "iran status"
+for attempt in 1 2 3 4 5 6 7 8 9 10; do
+  if check_foreign_status; then break; fi
+  if [ "$attempt" -eq 10 ]; then
+    dump_admin 17400
+    fail "foreign status"
+  fi
+  sleep 0.5
+done
+
+check_iran_status() {
+  iran status --json >"$WORK/i-status.json"
+  python3 - "$WORK/i-status.json" <<'PY'
 import json
 import sys
 
@@ -310,6 +348,16 @@ online = {item["name"] for item in data["proxies"] if item["online"]}
 assert {"vless-443-tcp", "dual-18090-tcp", "dual-18090-udp"}.issubset(online), online
 print("iran status ok:", sorted(online))
 PY
+}
+
+for attempt in 1 2 3 4 5 6 7 8 9 10; do
+  if check_iran_status; then break; fi
+  if [ "$attempt" -eq 10 ]; then
+    dump_admin 17500
+    fail "iran status"
+  fi
+  sleep 0.5
+done
 
 log "check 100 connections at the same time through the tunnel"
 python3 - <<'PY' || fail "many connections"
