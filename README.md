@@ -20,8 +20,8 @@ User --TCP/UDP--> Iran entry server (:public_port, IPv6 listener)
 * One **tunnel** is one panel inbound: a name, a panel port, a public port on Iran and a protocol (`tcp`, `udp` or `both`).
   A tunnel with `proto = "both"` opens the **same public port for TCP and UDP at the same time**.
 * No limit on the number of inbounds (up to 5000 per server). A port can be reused across protocols.
-* **Multiplexed pool**: one or more connections between the two servers carry every service; there is no separate connection between the servers for each user connection or each tunnel (`src/mux.rs`). `tunnel setting --pool N` (1-8, default 1) or menu option 10 (Edit settings) keeps N connections open; the Iran server puts each new stream on the least loaded one.
-* **Transport**: plain **TCP** (default) or our own **WebSocket** (`ws`, RFC 6455, `src/ws.rs`, no external WebSocket library). Both use the same tunnel port: the Iran server detects `GET ` (WebSocket) or `{` (raw JSON handshake). Set it on the foreign server with `tunnel setting --transport ws` or in the menu with option 10 (Edit settings).
+* **Multiplexed pool**: one or more connections between the two servers carry every service; there is no separate connection between the servers for each user connection or each tunnel (`src/mux.rs`). `tunnel setting --pool N` (1-8, default 2) or menu option 10 (Edit settings) keeps N connections open; the Iran server puts each new stream on the least loaded one.
+* **Transport**: our own **WebSocket** (`ws`, default, RFC 6455, `src/ws.rs`, no external WebSocket library) or plain **TCP** (`tcp`). Both use the same tunnel port: the Iran server detects `GET ` (WebSocket) or `{` (raw JSON handshake). Set it on the foreign server with `tunnel setting --transport tcp|ws` or in the menu with option 10 (Edit settings).
 * **TCP**: each user connection is a stream in that multiplexed connection; data is copied in 16 KB frames, `TCP_NODELAY`, no TLS wrapper.
 * **UDP**: real datagram model. Each datagram keeps its boundary (one frame per datagram, never a byte stream). Each user address gets a session with a 120 s idle timeout (max 100 000 sessions per UDP inbound).
 * **Backpressure**: every stream and UDP session has a 1 MiB byte window per direction. A sender waits when its window is used up; queues are bounded (128 frames to the writer, 256 events per stream). Slow sockets push back on senders, so RAM does not grow without limit under load.
@@ -155,8 +155,8 @@ sudo ufw allow 443/tcp && sudo ufw allow 443/udp
 
 ## Protocol (v3, multiplexed, transport and pool)
 
-* Transport: one or more connections over IPv6 from the relay to the Iran server (`bind_addr:tunnel_port`), plain **TCP** (default) or **WebSocket** (`ws`, path `/tunnel`, binary frames, no external WebSocket library). The entry server tells the two apart by the first line on the same port.
-* Pool: the relay opens `pool` connections (1-8, default 1) with the same `pool_id`; every connection sends the full inbound list. Each new TCP stream or UDP flow goes to the connection with the fewest open streams (round-robin on ties). A UDP flow is resumed on any live connection after a short drop; public ports close only when every connection has been gone for 6 s.
+* Transport: one or more connections over IPv6 from the relay to the Iran server (`bind_addr:tunnel_port`), **WebSocket** (`ws`, default, path `/tunnel`, binary frames, no external WebSocket library) or plain **TCP** (`tcp`). The entry server tells the two apart by the first line on the same port.
+* Pool: the relay opens `pool` connections (1-8, default 2) with the same `pool_id`; every connection sends the full inbound list. Each new TCP stream or UDP flow goes to the connection with the fewest open streams (round-robin on ties). A UDP flow is resumed on any live connection after a short drop; public ports close only when every connection has been gone for 6 s.
 * Handshake: newline of JSON (`hello` with token, version, protocol 3, `pool_id`, `index`, `pool`, `transport` → `welcome` with version, protocol, `udp_packet_size` and features `mux-v2`, `udp-datagram`, `reconnect`, `pool`, `ws`). Protocol v2 relays still work with the new entry (one TCP connection, no pool). A new relay that talks to an old v2 entry gets an error and falls back by itself to one TCP connection with protocol 2.
 * After the handshake, binary frames: `[kind: u8][stream: u32][len: u32][payload]`.
   * Session frames (stream 0): `REGISTER` (JSON `{name, proto, local_port, remote_port}`), `REGISTERED` (JSON `{name, ok}`), `REGISTER_END` (the relay sent its complete list; the entry closes removed inbounds), `PING` / `PONG` every 10 s (connection closed after 35 s of silence).
@@ -190,8 +190,8 @@ foreign_addr = "2001:db8::1"
 api_port = 0            # 0 = default (Iran 7500, foreign 7400), 127.0.0.1 only
 token = "..."
 udp_packet_size = 1500  # largest UDP payload forwarded (64-65507), larger datagrams are dropped
-transport = "tcp"       # tcp or ws (foreign server)
-pool = 1                # parallel connections between the servers, 1-8 (foreign server)
+transport = "ws"        # ws (default) or tcp (foreign server)
+pool = 2                # parallel connections between the servers, 1-8 (foreign server, default 2)
 
 [[tunnels]]
 name = "vless-443"
@@ -230,5 +230,5 @@ cargo test --locked               # unit tests + tests/e2e.rs (real binary, IPv6
 bash tests/smoke.sh               # Linux smoke test with a fake panel (used by "Deploy Smoke Tests")
 ```
 
-Release assets (`v1.1.2`): `tunnel-1.1.2-x86_64-unknown-linux-gnu.tar.gz`, `tunnel-1.1.2-aarch64-unknown-linux-gnu.tar.gz`, `tunnel-1.1.2-checksums.txt`.
+Release assets (`v1.1.3`): `tunnel-1.1.3-x86_64-unknown-linux-gnu.tar.gz`, `tunnel-1.1.3-aarch64-unknown-linux-gnu.tar.gz`, `tunnel-1.1.3-checksums.txt`.
 The `Release` workflow builds them; `Deploy Smoke Tests` runs unit tests, the installer check on Linux and the IPv6 smoke test on every push to `main`.

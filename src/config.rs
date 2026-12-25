@@ -66,9 +66,9 @@ pub struct Config {
     pub api_port: u16,
     pub token: String,
     pub udp_packet_size: u16,
-    /// Transport between the servers: tcp (default) or ws.
+    /// Transport between the servers: ws (default) or tcp.
     pub transport: String,
-    /// Number of parallel connections between the servers (1-8).
+    /// Number of parallel connections between the servers (1-8, default 2).
     pub pool: u32,
     pub tunnels: Vec<Tunnel>,
     pub tuning: Tuning,
@@ -86,8 +86,8 @@ impl Default for Config {
             api_port: 0,
             token: String::new(),
             udp_packet_size: 1500,
-            transport: "tcp".into(),
-            pool: 1,
+            transport: "ws".into(),
+            pool: 2,
             tunnels: Vec::new(),
             tuning: Tuning::default(),
         }
@@ -665,8 +665,8 @@ mod tests {
     fn old_config_without_transport_fields_loads_with_defaults() {
         let old = "version = 1\nrole = \"foreign\"\ntunnel_port = 7000\ntoken = \"x\"\n";
         let cfg: Config = toml::from_str(old).unwrap();
-        assert_eq!(cfg.transport, "tcp");
-        assert_eq!(cfg.pool, 1);
+        assert_eq!(cfg.transport, "ws");
+        assert_eq!(cfg.pool, 2);
     }
 
     #[test]

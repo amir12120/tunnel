@@ -6,7 +6,26 @@ use crate::service;
 use crate::tune;
 use crate::{ConnectArgs, ListArgs, LogsArgs, StatusArgs, UninstallArgs, UpdateArgs};
 
-fn pause_hint() {}
+/// Clear the terminal before a new menu page. Piped output stays plain.
+fn clear_screen() {
+    use std::io::{IsTerminal, Write};
+    let mut out = std::io::stdout();
+    if out.is_terminal() {
+        let _ = write!(out, "\x1b[2J\x1b[3J\x1b[H");
+        let _ = out.flush();
+    }
+}
+
+/// On a terminal, wait for Enter before the menu clears the result page.
+fn pause_hint() {
+    use std::io::{IsTerminal, Write};
+    if std::io::stdout().is_terminal() {
+        print!("\nPress Enter to return to the menu...");
+        let _ = std::io::stdout().flush();
+        let mut line = String::new();
+        let _ = std::io::stdin().read_line(&mut line);
+    }
+}
 
 fn menu_new(cfg: &mut Config) {
     println!();
@@ -392,6 +411,7 @@ pub fn menu() -> i32 {
     }
     loop {
         let mut cfg = Config::load();
+        clear_screen();
         println!();
         commands::header(&cfg);
         // The Iran entry server does not manage tunnels: the foreign server
@@ -438,10 +458,10 @@ pub fn menu() -> i32 {
             Ok(value) => value,
             Err(_) => return 0,
         };
-        pause_hint();
         if matches!(choice.as_str(), "0" | "q" | "exit") {
             return 0;
         }
+        clear_screen();
         let action = choice
             .parse::<usize>()
             .ok()
@@ -508,5 +528,6 @@ pub fn menu() -> i32 {
             }
             _ => println!("  Unknown option."),
         }
+        pause_hint();
     }
 }

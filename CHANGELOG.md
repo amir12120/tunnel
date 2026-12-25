@@ -1,5 +1,10 @@
 # Changelog
 
+## v1.1.3
+
+* Default transport is now `ws` (WebSocket) and the default connection pool is 2. Existing config files keep their values. The Iran server still accepts TCP and WebSocket on the same tunnel port, so no change is needed there.
+* Menu: every page now clears the screen first. After you pick an option, the result is shown on a fresh screen, and the menu waits for Enter before it clears the screen and shows the menu again. Piped output (tests, logs) stays plain.
+
 ## v1.1.2
 
 * Fix a race in the Iran entry server with a connection pool: when two pool connections sent their inbound list at the same time, both could pass the "already open" check. The second one then aborted the running public listener of the first one and its own bind could fail, so a public port (often UDP) stayed closed. Inbound registration and removal now run one at a time under a lock.
