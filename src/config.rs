@@ -11,6 +11,8 @@ pub const ADMIN_PORT_IRAN: u16 = 7500;
 pub const ADMIN_PORT_FOREIGN: u16 = 7400;
 pub const MAX_TUNNELS: usize = 5000;
 pub const PROTOS: [&str; 3] = ["tcp", "udp", "both"];
+pub const TRANSPORTS: [&str; 2] = ["tcp", "ws"];
+pub const MAX_POOL: u32 = 8;
 pub const PAIR_PREFIX: &str = "tunnel://";
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -64,6 +66,10 @@ pub struct Config {
     pub api_port: u16,
     pub token: String,
     pub udp_packet_size: u16,
+    /// Transport between the servers: tcp (default) or ws.
+    pub transport: String,
+    /// Number of parallel connections between the servers (1-8).
+    pub pool: u32,
     pub tunnels: Vec<Tunnel>,
     pub tuning: Tuning,
 }
@@ -80,6 +86,8 @@ impl Default for Config {
             api_port: 0,
             token: String::new(),
             udp_packet_size: 1500,
+            transport: "tcp".into(),
+            pool: 1,
             tunnels: Vec::new(),
             tuning: Tuning::default(),
         }
@@ -490,6 +498,12 @@ impl Config {
         if !(64..=65507).contains(&self.udp_packet_size) {
             problems.push("udp packet size must be 64-65507".to_string());
         }
+        if !TRANSPORTS.contains(&self.transport.as_str()) {
+            problems.push("transport must be tcp or ws".to_string());
+        }
+        if self.pool == 0 || self.pool > MAX_POOL {
+            problems.push(format!("pool must be 1-{}", MAX_POOL));
+        }
         if self.token.is_empty() {
             problems.push("no token configured".to_string());
         }
@@ -627,6 +641,32 @@ mod tests {
     fn defaults_are_valid_after_address() {
         assert_eq!(sample("iran").validate(), Vec::<String>::new());
         assert_eq!(sample("foreign").validate(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn transport_and_pool_validation() {
+        let mut cfg = sample("foreign");
+        for t in ["tcp", "ws"] {
+            cfg.transport = t.into();
+            assert_eq!(cfg.validate(), Vec::<String>::new());
+        }
+        cfg.transport = "kcp".into();
+        assert!(cfg.validate().join(" ").contains("transport"));
+        cfg.transport = "tcp".into();
+        cfg.pool = 4;
+        assert_eq!(cfg.validate(), Vec::<String>::new());
+        cfg.pool = 0;
+        assert!(cfg.validate().join(" ").contains("pool"));
+        cfg.pool = 9;
+        assert!(cfg.validate().join(" ").contains("pool"));
+    }
+
+    #[test]
+    fn old_config_without_transport_fields_loads_with_defaults() {
+        let old = "version = 1\nrole = \"foreign\"\ntunnel_port = 7000\ntoken = \"x\"\n";
+        let cfg: Config = toml::from_str(old).unwrap();
+        assert_eq!(cfg.transport, "tcp");
+        assert_eq!(cfg.pool, 1);
     }
 
     #[test]

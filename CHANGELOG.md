@@ -1,10 +1,18 @@
 # Changelog
 
-## Unreleased
+## v1.1.0
 
+* **WebSocket transport (`ws`)**: set it on the foreign server with `tunnel setting --transport tcp|ws` (default `tcp`). The Iran server auto-detects TCP or WebSocket on the same tunnel port (`GET ` = WebSocket, `{` = raw handshake). Our own RFC 6455 implementation in `src/ws.rs` (sha1, handshake client/server, binary frames, masking, ping→pong), no external WebSocket library.
+* **Connection pool**: `tunnel setting --pool N` on the foreign server (1-8, default 1). The relay opens N connections with one shared `pool_id`; every connection registers the full tunnel list. Each new stream or UDP flow goes to the least loaded connection (round-robin on ties). UDP flows are resumed on any live connection of the pool after a short drop; public ports close only when all connections are gone for 6 s.
+* **Protocol v3**: `hello` carries `pool_id`, `index`, `pool` and `transport`; `welcome` features add `pool` and `ws`. The entry still accepts protocol v2 relays (one TCP connection, no pool). A new relay that reaches an old v2 entry falls back by itself to one TCP connection with protocol 2.
+* Status: `tunnel status` shows transport, pool size and live sessions; `tunnel status --json` adds `transport`, `pool` and `sessions`; admin snapshots add `sessions`.
+* Settings: `tunnel setting` shows and validates transport and pool; `--transport` and `--pool` are refused on the Iran server.
 * Menu on the Iran server: removed the tunnel options that do nothing there (new, edit, delete, list tunnels). The foreign server sends its tunnel list and the Iran server opens those public ports. The Iran menu is now: 1 Status, 2 Start, 3 Stop, 4 Restart, 5 Logs, 6 Edit settings, 7 Show pairing code, 8 Network tuning, 9 Show config file, 10 Update from GitHub, 11 Uninstall. The foreign menu keeps its numbers.
 * README (English and Persian): menu table shows Iran and foreign numbers side by side; the pairing code is menu option 7 on the Iran server.
-* Tests: end-to-end and install-job menu checks use the Iran numbering and check that the removed options are not shown on the Iran server.
+* Tests: end-to-end and install-job menu checks use the Iran numbering and check that the removed options are not shown on the Iran server. This menu fix was committed after the v1.0.2 release, so v1.0.2 installs still showed the full foreign menu; v1.1.0 is the first release with the Iran menu.
+* Tests: new end-to-end test for `transport = "ws"` + `pool = 2` (TCP and UDP, 256 KiB through WebSocket frames, 30 parallel connections, pool reconnect after a cut with UDP session kept); WebSocket unit tests; fixed a read-state bug when a WebSocket frame is larger than one read (40 KB roundtrip).
+* Tests: end-to-end test now kills the daemons it started at the end (it leaked one running daemon).
+* Note: WSS (WebSocket over TLS) is not in this release yet.
 
 ## v1.0.2
 

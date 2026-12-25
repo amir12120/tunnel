@@ -642,6 +642,16 @@ pub fn collect_status(cfg: &Config) -> serde_json::Value {
     }
     if cfg.role == "foreign" {
         info["foreign_addr"] = json!(cfg.foreign_addr);
+        info["transport"] = json!(cfg.transport);
+        info["pool"] = json!(cfg.pool);
+    }
+    if let Some(admin) = &admin {
+        if let Some(sessions) = admin.get("sessions") {
+            info["sessions"] = sessions.clone();
+        }
+        if let Some(streams) = admin.get("streams") {
+            info["streams"] = streams.clone();
+        }
     }
     info
 }
@@ -684,14 +694,19 @@ pub fn cmd_status(args: &StatusArgs) -> i32 {
     println!("daemon  : {}", if info["connected"].as_bool().unwrap_or(false) { "connected" } else { "not connected" });
     if cfg.role == "iran" {
         println!(
-            "listen  : {} | tunnel port {}/TCP over IPv6 | public IPv6 {}",
+            "listen  : {} | tunnel port {}/TCP over IPv6 | transport TCP / WS | public IPv6 {}",
             cfg.bind_addr, cfg.tunnel_port, cfg.public_addr
         );
     } else {
         println!(
-            "peer    : {} over IPv6",
-            util::hostport(&cfg.foreign_addr, cfg.tunnel_port)
+            "peer    : {} over IPv6 | transport {} | pool {} connection(s)",
+            util::hostport(&cfg.foreign_addr, cfg.tunnel_port),
+            cfg.transport,
+            cfg.pool
         );
+    }
+    if info["api"].as_bool().unwrap_or(false) && info["sessions"].is_u64() {
+        println!("sessions: {}", info["sessions"].as_u64().unwrap_or(0));
     }
     let proxies = info["proxies"].as_array().cloned().unwrap_or_default();
     if !cfg.tunnels.is_empty() {
@@ -995,6 +1010,27 @@ pub fn cmd_setting(args: &SettingArgs) -> i32 {
         cfg.udp_packet_size = size;
         changed = true;
     }
+    if let Some(value) = &args.transport {
+        if cfg.role != "foreign" {
+            die("--transport is for the foreign server (the Iran server accepts tcp and ws on the same port).");
+        }
+        let value = value.trim().to_lowercase();
+        if !config::TRANSPORTS.contains(&value.as_str()) {
+            die("transport must be tcp or ws.");
+        }
+        cfg.transport = value;
+        changed = true;
+    }
+    if let Some(value) = args.pool {
+        if cfg.role != "foreign" {
+            die("--pool is for the foreign server.");
+        }
+        if value == 0 || value > config::MAX_POOL {
+            die(&format!("pool must be 1-{}.", config::MAX_POOL));
+        }
+        cfg.pool = value;
+        changed = true;
+    }
     if !changed {
         println!("Current settings:");
         println!("  tunnel port     : {}", cfg.tunnel_port);
@@ -1003,12 +1039,14 @@ pub fn cmd_setting(args: &SettingArgs) -> i32 {
             println!("  bind address    : {}", cfg.bind_addr);
         } else {
             println!("  Iran IPv6       : {}", cfg.foreign_addr);
+            println!("  transport       : {}", cfg.transport);
+            println!("  pool            : {} connection(s)", cfg.pool);
         }
         println!("  token           : {} characters", cfg.token.len());
         println!("  udp packet size : {}", cfg.udp_packet_size);
         println!("  API port        : {}", cfg.api_port());
         println!();
-        println!("Change one with --tunnel-port, --server/--public-addr, --token, --udp-packet-size or --api-port.");
+        println!("Change one with --tunnel-port, --server/--public-addr, --token, --udp-packet-size, --api-port, --transport or --pool.");
         println!("Or open the menu (sudo tunnel) and choose Edit settings.");
         return 0;
     }

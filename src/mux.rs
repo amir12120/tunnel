@@ -1,5 +1,8 @@
-//! Multiplexed transport: one TCP connection between the two servers carries
-//! every TCP stream and every UDP session.
+//! Multiplexed transport: TCP (and WebSocket) connections between the two
+//! servers carry every TCP stream and every UDP session as frames.
+//!
+//! A relay may keep several such connections open (`pool`); the entry server
+//! picks the least loaded one for each new stream.
 //!
 //! Frame layout (big-endian):
 //!   [kind: u8][stream: u32][len: u32][payload: len bytes]
@@ -17,7 +20,6 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
-use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, Notify};
 
@@ -100,7 +102,7 @@ impl Frame {
     }
 }
 
-pub async fn write_frame<W: AsyncWrite + Unpin>(writer: &mut W, frame: &Frame) -> io::Result<()> {
+pub async fn write_frame<W: AsyncWrite + Unpin + ?Sized>(writer: &mut W, frame: &Frame) -> io::Result<()> {
     if frame.payload.len() > MAX_PAYLOAD {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "frame payload too large"));
     }
@@ -109,11 +111,12 @@ pub async fn write_frame<W: AsyncWrite + Unpin>(writer: &mut W, frame: &Frame) -
     buf.extend_from_slice(&frame.stream.to_be_bytes());
     buf.extend_from_slice(&(frame.payload.len() as u32).to_be_bytes());
     buf.extend_from_slice(&frame.payload);
-    writer.write_all(&buf).await
+    writer.write_all(&buf).await?;
+    writer.flush().await
 }
 
 /// Read one frame. `Ok(None)` means the stream ended between frames.
-pub async fn read_frame<R: AsyncRead + Unpin>(reader: &mut R) -> io::Result<Option<Frame>> {
+pub async fn read_frame<R: AsyncRead + Unpin + ?Sized>(reader: &mut R) -> io::Result<Option<Frame>> {
     let mut header = [0u8; HEADER];
     match reader.read_exact(&mut header).await {
         Ok(_) => {}
@@ -133,7 +136,7 @@ pub async fn read_frame<R: AsyncRead + Unpin>(reader: &mut R) -> io::Result<Opti
     Ok(Some(Frame { kind, stream, payload }))
 }
 
-pub fn buffered(stream: OwnedReadHalf) -> BufReader<OwnedReadHalf> {
+pub fn buffered<R: AsyncRead + Unpin>(stream: R) -> BufReader<R> {
     BufReader::with_capacity(64 * 1024, stream)
 }
 
@@ -147,7 +150,7 @@ pub struct FrameSender {
 
 /// Start the writer task. It sends a PING when nothing else was written for
 /// `HEARTBEAT`, and marks the connection closed when writing fails.
-pub fn spawn_writer(mut writer: OwnedWriteHalf) -> (FrameSender, tokio::task::JoinHandle<()>) {
+pub fn spawn_writer<W: AsyncWrite + Unpin + Send + 'static>(mut writer: W) -> (FrameSender, tokio::task::JoinHandle<()>) {
     let (tx, mut rx) = mpsc::channel::<Frame>(WRITE_QUEUE);
     let closed = Arc::new(AtomicBool::new(false));
     let notify = Arc::new(Notify::new());
@@ -181,6 +184,11 @@ pub fn spawn_writer(mut writer: OwnedWriteHalf) -> (FrameSender, tokio::task::Jo
 impl FrameSender {
     pub fn is_closed(&self) -> bool {
         self.closed.load(Ordering::SeqCst)
+    }
+
+    /// True when the writer queue is full (backpressure on this connection).
+    pub fn is_full(&self) -> bool {
+        self.tx.capacity() == 0
     }
 
     pub fn close(&self) {

@@ -1,17 +1,21 @@
-//! Tunnel protocol v2: handshake, pairing data and session metadata.
+//! Tunnel protocol v3: handshake, pairing data and session metadata.
 //!
-//! One IPv6 TCP connection per relay session carries the JSON handshake
+//! The relay opens one or more connections (`pool`) over IPv6 TCP or
+//! WebSocket (`ws`). The entry server auto-detects the transport on the same
+//! tunnel port. Every connection has the JSON handshake
 //! (`hello` / `welcome`, one line each) and then multiplexed binary frames
-//! (see `mux.rs`). All user TCP connections and UDP sessions share this one
-//! connection.
+//! (see `mux.rs`). Protocol v2 clients are still accepted (single TCP
+//! connection, no pool).
 
 use serde::{Deserialize, Serialize};
 use std::io;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 pub const MAX_LINE: usize = 16 * 1024;
-pub const PROTOCOL_VERSION: u32 = 2;
-pub const FEATURES: [&str; 3] = ["mux-v2", "udp-datagram", "reconnect"];
+pub const PROTOCOL_VERSION: u32 = 3;
+/// Oldest protocol the entry server still accepts.
+pub const MIN_PROTOCOL_VERSION: u32 = 2;
+pub const FEATURES: [&str; 5] = ["mux-v2", "udp-datagram", "reconnect", "pool", "ws"];
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -22,6 +26,18 @@ pub enum Control {
         role: String,
         version: String,
         proto: u32,
+        /// Same value on every connection of one relay pool.
+        #[serde(default)]
+        pool_id: String,
+        /// Connection number inside the pool (0-based).
+        #[serde(default)]
+        index: u32,
+        /// Number of connections the relay keeps open.
+        #[serde(default)]
+        pool: u32,
+        /// Transport the relay uses: tcp or ws.
+        #[serde(default)]
+        transport: String,
     },
     /// Entry -> relay: authentication accepted.
     Welcome {
@@ -124,6 +140,10 @@ mod tests {
                 role: "relay".into(),
                 version: "1.0.0".into(),
                 proto: PROTOCOL_VERSION,
+                pool_id: String::new(),
+                index: 0,
+                pool: 1,
+                transport: "tcp".into(),
             },
             Control::Welcome {
                 version: "1.0.0".into(),
@@ -149,11 +169,29 @@ mod tests {
             token: "abc".into(),
             role: "relay".into(),
             version: "1.0.0".into(),
-            proto: 2,
+            proto: 3,
+            pool_id: String::new(),
+            index: 0,
+            pool: 1,
+            transport: "tcp".into(),
         };
         let text = serde_json::to_string(&hello).unwrap();
         assert!(text.contains("\"type\":\"hello\""), "{}", text);
-        assert!(text.contains("\"proto\":2"), "{}", text);
+        assert!(text.contains("\"proto\":3"), "{}", text);
+    }
+
+    #[test]
+    fn old_hello_without_pool_fields_is_accepted() {
+        let old = r#"{"type":"hello","token":"t","role":"relay","version":"1.0.0","proto":2}"#;
+        let hello: Control = serde_json::from_str(old).unwrap();
+        match hello {
+            Control::Hello { proto, pool, pool_id, .. } => {
+                assert_eq!(proto, 2);
+                assert_eq!(pool, 0);
+                assert!(pool_id.is_empty());
+            }
+            _ => panic!("not a hello"),
+        }
     }
 
     #[test]

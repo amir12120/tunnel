@@ -1,12 +1,13 @@
 //! Relay client (foreign panel server):
 //!
-//! * dials the Iran server on its IPv6 address (one multiplexed connection),
+//! * dials the Iran server on its IPv6 address (a pool of one or more
+//!   multiplexed connections over TCP or WebSocket),
 //! * registers every proxy (one per tunnel and protocol) and sends
-//!   REGISTER_END with the full list,
+//!   REGISTER_END with the full list on each connection,
 //! * for every OPEN frame dials the local panel port and bridges that stream
 //!   (TCP) or keeps a UDP session with the panel for that stream id,
-//! * reconnects automatically; UDP sessions stay alive for a short grace
-//!   period so a quick reconnect keeps them.
+//! * reconnects each connection by itself; UDP sessions stay alive for a
+//!   short grace period so a quick reconnect keeps them.
 
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
@@ -18,10 +19,11 @@ use tokio::net::{TcpStream, UdpSocket};
 use tokio::sync::mpsc;
 use tokio::time::timeout;
 
-use crate::config::{Config, ProxyDef};
+use crate::config::{Config, ProxyDef, MAX_POOL};
 use crate::logger;
 use crate::mux::{self, kind, Frame, MuxSession, StreamEvent};
 use crate::protocol::{self, Control, OpenMeta, RegisterMeta, RegisteredReply, PROTOCOL_VERSION};
+use crate::ws;
 
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
@@ -41,8 +43,10 @@ pub struct RelayShared {
     proxies: Vec<ProxyDef>,
     counters: Mutex<HashMap<String, (u64, u64)>>,
     session_seq: AtomicU64,
-    current: Mutex<Option<Arc<MuxSession>>>,
+    sessions: Mutex<Vec<Arc<MuxSession>>>,
     udp: Mutex<HashMap<u32, RelayUdp>>,
+    /// The entry server uses protocol v2 (old binary): one TCP connection.
+    legacy: AtomicBool,
 }
 
 impl RelayShared {
@@ -54,13 +58,37 @@ impl RelayShared {
             proxies: cfg.expected_proxies(),
             counters: Mutex::new(HashMap::new()),
             session_seq: AtomicU64::new(0),
-            current: Mutex::new(None),
+            sessions: Mutex::new(Vec::new()),
             udp: Mutex::new(HashMap::new()),
+            legacy: AtomicBool::new(false),
         })
     }
 
-    fn current_session(&self) -> Option<Arc<MuxSession>> {
-        self.current.lock().unwrap().clone()
+    fn live_sessions(&self) -> Vec<Arc<MuxSession>> {
+        self.sessions.lock().unwrap().clone()
+    }
+
+    fn add_session(&self, session: Arc<MuxSession>) {
+        self.sessions.lock().unwrap().push(session);
+        self.connected.store(true, Ordering::SeqCst);
+    }
+
+    fn remove_session(&self, session: &Arc<MuxSession>) {
+        let mut sessions = self.sessions.lock().unwrap();
+        sessions.retain(|s| s.id != session.id);
+        if sessions.is_empty() {
+            self.connected.store(false, Ordering::SeqCst);
+        }
+    }
+
+    /// The live connection on which stream `id` is bound, if any.
+    fn session_with_stream(&self, id: u32) -> Option<Arc<MuxSession>> {
+        for session in self.live_sessions() {
+            if session.ctx(id).is_some() {
+                return Some(session);
+            }
+        }
+        None
     }
 
     fn next_session_id(&self) -> u64 {
@@ -86,6 +114,7 @@ impl RelayShared {
             "version": self.version,
             "connected": connected,
             "entry": self.entry,
+            "sessions": self.sessions.lock().unwrap().len(),
             "udp_sessions": self.udp.lock().unwrap().len(),
             "proxies": self.proxies.iter().map(|p| {
                 let (active, total) = counters.get(&p.name).copied().unwrap_or((0, 0));
@@ -117,36 +146,130 @@ pub async fn run_relay(cfg: Config) -> Result<(), BoxError> {
             ));
         }
     });
+
+    let transport = match cfg.transport.as_str() {
+        "ws" => "ws",
+        _ => "tcp",
+    };
+    let pool = cfg.pool.clamp(1, MAX_POOL);
+    let pool_id = format!("{:016x}{:016x}", rand::random::<u64>(), rand::random::<u64>());
     logger::info(&format!(
-        "relay: target {} over IPv6, {} proxies",
+        "relay: target {} over IPv6, {} proxies, transport {}, {} connection(s)",
         shared.entry,
-        shared.proxies.len()
+        shared.proxies.len(),
+        transport,
+        pool
     ));
 
+    let mut tasks = Vec::new();
+    for index in 0..pool {
+        let cfg = cfg.clone();
+        let shared = shared.clone();
+        let pool_id = pool_id.clone();
+        tasks.push(tokio::spawn(async move {
+            worker(cfg, entry, shared, pool_id, index, pool, transport).await;
+        }));
+    }
+    for task in tasks {
+        let _ = task.await;
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn worker(
+    cfg: Config,
+    entry: SocketAddr,
+    shared: Arc<RelayShared>,
+    pool_id: String,
+    index: u32,
+    pool: u32,
+    transport: &'static str,
+) {
     loop {
-        match session(&cfg, entry, &shared).await {
-            Ok(()) => logger::warn("relay: tunnel connection closed; reconnecting"),
-            Err(e) => logger::warn(&format!(
-                "relay: tunnel connection failed: {}; reconnecting",
-                e
+        let legacy = shared.legacy.load(Ordering::SeqCst);
+        if legacy && index > 0 {
+            // The entry server is protocol v2: it supports one connection.
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            continue;
+        }
+        let proto_req = if legacy { 2 } else { PROTOCOL_VERSION };
+        let use_pool = if legacy { 1 } else { pool };
+        match connect_session(
+            &cfg,
+            entry,
+            &shared,
+            &pool_id,
+            index,
+            use_pool,
+            transport,
+            proto_req,
+        )
+        .await
+        {
+            Ok(()) => logger::warn(&format!(
+                "relay: connection {}/{} closed; reconnecting",
+                index + 1,
+                use_pool
             )),
+            Err(e) => {
+                let text = e.to_string();
+                if !legacy && text.contains("incompatible protocol version") {
+                    shared.legacy.store(true, Ordering::SeqCst);
+                    logger::warn(&format!(
+                        "relay: entry server uses protocol v2; using one {} connection",
+                        transport
+                    ));
+                } else {
+                    logger::warn(&format!(
+                        "relay: connection {}/{} failed: {}; reconnecting",
+                        index + 1,
+                        use_pool,
+                        e
+                    ));
+                }
+            }
         }
         tokio::time::sleep(RECONNECT_DELAY).await;
     }
 }
 
-async fn session(cfg: &Config, entry: SocketAddr, shared: &Arc<RelayShared>) -> Result<(), BoxError> {
-    let mut stream = timeout(Duration::from_secs(10), TcpStream::connect(entry))
+#[allow(clippy::too_many_arguments)]
+async fn connect_session(
+    cfg: &Config,
+    entry: SocketAddr,
+    shared: &Arc<RelayShared>,
+    pool_id: &str,
+    index: u32,
+    pool: u32,
+    transport: &str,
+    proto_req: u32,
+) -> Result<(), BoxError> {
+    let tcp = timeout(Duration::from_secs(10), TcpStream::connect(entry))
         .await
         .map_err(|_| "connect timeout")??;
-    let _ = stream.set_nodelay(true);
+    let _ = tcp.set_nodelay(true);
+    let host = format!("[{}]:{}", entry.ip(), entry.port());
+
+    let mut stream: ws::BoxStream = Box::new(tcp);
+    if transport == "ws" {
+        timeout(Duration::from_secs(10), ws::client_handshake(&mut stream, &host))
+            .await
+            .map_err(|_| "websocket handshake timeout")??;
+        stream = Box::new(ws::WsStream::new(stream, ws::Role::Client));
+    }
+
     protocol::write_json_line(
         &mut stream,
         &Control::Hello {
             token: cfg.token.clone(),
             role: "relay".into(),
             version: shared.version.clone(),
-            proto: PROTOCOL_VERSION,
+            proto: proto_req,
+            pool_id: pool_id.to_string(),
+            index,
+            pool,
+            transport: transport.to_string(),
         },
     )
     .await?;
@@ -158,9 +281,9 @@ async fn session(cfg: &Config, entry: SocketAddr, shared: &Arc<RelayShared>) -> 
     .await
     .map_err(|_| "handshake timeout")??
     .ok_or("entry closed the connection")?;
-    match serde_json::from_str::<Control>(&first)? {
+    let accepted_proto = match serde_json::from_str::<Control>(&first)? {
         Control::Welcome { proto, features, .. } => {
-            if proto != PROTOCOL_VERSION || !features.iter().any(|f| f == "mux-v2") {
+            if proto < 2 || !features.iter().any(|f| f == "mux-v2") {
                 return Err(format!(
                     "entry server uses protocol v{} (features: {}); it needs an update to protocol v{}",
                     proto,
@@ -169,22 +292,24 @@ async fn session(cfg: &Config, entry: SocketAddr, shared: &Arc<RelayShared>) -> 
                 )
                 .into());
             }
+            proto
         }
         Control::Error { error } => return Err(format!("entry refused: {}", error).into()),
         _ => return Err("unexpected answer from the entry server".into()),
-    }
+    };
 
-    let (read_half, write_half) = stream.into_split();
+    let (read_half, write_half) = tokio::io::split(stream);
     let (sender, writer_task) = mux::spawn_writer(write_half);
     let mut reader = mux::buffered(read_half);
     let session = MuxSession::new(shared.next_session_id(), sender.clone());
 
-    *shared.current.lock().unwrap() = Some(session.clone());
-    shared.connected.store(true, Ordering::SeqCst);
-    logger::info(&format!(
-        "relay: connected to entry {} (multiplexed, protocol v{})",
-        shared.entry, PROTOCOL_VERSION
-    ));
+    shared.add_session(session.clone());
+    if index == 0 || pool <= 1 {
+        logger::info(&format!(
+            "relay: connected to entry {} (multiplexed, protocol v{}, transport {}, pool {}/{})",
+            shared.entry, accepted_proto, transport, index + 1, pool
+        ));
+    }
 
     for proxy in &shared.proxies {
         let meta = RegisterMeta {
@@ -255,14 +380,16 @@ async fn session(cfg: &Config, entry: SocketAddr, shared: &Arc<RelayShared>) -> 
                     }
                 }
                 kind::REGISTERED => {
-                    if let Ok(reply) = serde_json::from_slice::<RegisteredReply>(&frame.payload) {
-                        if reply.ok {
-                            logger::info(&format!("relay: proxy {} is registered", reply.name));
-                        } else {
-                            logger::warn(&format!(
-                                "relay: entry could not open the public port for {}",
-                                reply.name
-                            ));
+                    if index == 0 {
+                        if let Ok(reply) = serde_json::from_slice::<RegisteredReply>(&frame.payload) {
+                            if reply.ok {
+                                logger::info(&format!("relay: proxy {} is registered", reply.name));
+                            } else {
+                                logger::warn(&format!(
+                                    "relay: entry could not open the public port for {}",
+                                    reply.name
+                                ));
+                            }
                         }
                     }
                 }
@@ -273,42 +400,30 @@ async fn session(cfg: &Config, entry: SocketAddr, shared: &Arc<RelayShared>) -> 
     }
     .await;
 
-    {
-        let mut current = shared.current.lock().unwrap();
-        if current.as_ref().map(|s| s.id) == Some(session.id) {
-            *current = None;
-        }
-    }
-    shared.connected.store(false, Ordering::SeqCst);
+    shared.remove_session(&session);
     session.close();
     writer_task.abort();
 
-    let shared_grace = shared.clone();
-    let dead_id = session.id;
-    tokio::spawn(async move {
-        tokio::time::sleep(DISCONNECT_GRACE).await;
-        let still_gone = {
-            let current = shared_grace.current.lock().unwrap();
-            match current.as_ref() {
-                None => true,
-                Some(active) => active.id == dead_id,
-            }
-        };
-        if still_gone && shared_grace.current_session().is_none() {
-            let count = {
-                let mut map = shared_grace.udp.lock().unwrap();
-                let count = map.len();
-                map.clear();
-                count
-            };
-            if count > 0 {
-                logger::info(&format!(
-                    "relay: {} UDP session(s) closed after the grace period",
+    if shared.live_sessions().is_empty() {
+        let shared_grace = shared.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(DISCONNECT_GRACE).await;
+            if shared_grace.live_sessions().is_empty() {
+                let count = {
+                    let mut map = shared_grace.udp.lock().unwrap();
+                    let count = map.len();
+                    map.clear();
                     count
-                ));
+                };
+                if count > 0 {
+                    logger::info(&format!(
+                        "relay: {} UDP session(s) closed after the grace period",
+                        count
+                    ));
+                }
             }
-        }
-    });
+        });
+    }
 
     result
 }
@@ -393,7 +508,7 @@ async fn relay_tcp_task(
 }
 
 /// One UDP session with the panel. The socket stays open across a short
-/// reconnect; the entry server re-attaches the stream id to the new session.
+/// reconnect; the entry server re-attaches the stream id to a live connection.
 async fn relay_udp_task(
     shared: Arc<RelayShared>,
     id: u32,
@@ -406,7 +521,7 @@ async fn relay_udp_task(
         Ok(socket) => socket,
         Err(e) => {
             logger::warn(&format!("relay: udp socket for {} failed: {}", proxy, e));
-            if let Some(session) = shared.current_session() {
+            if let Some(session) = shared.session_with_stream(id) {
                 session.sender.try_send(Frame::reset(id));
                 session.remove(id);
             }
@@ -420,7 +535,7 @@ async fn relay_udp_task(
             "relay: panel udp port {} for {} failed: {}",
             local_port, proxy, e
         ));
-        if let Some(session) = shared.current_session() {
+        if let Some(session) = shared.session_with_stream(id) {
             session.sender.try_send(Frame::reset(id));
             session.remove(id);
         }
@@ -439,7 +554,7 @@ async fn relay_udp_task(
                         deadline = tokio::time::Instant::now() + UDP_IDLE;
                         let len = datagram.len();
                         if socket.send(&datagram).await.is_ok() {
-                            if let Some(session) = shared.current_session() {
+                            if let Some(session) = shared.session_with_stream(id) {
                                 session.credit(id, len).await;
                             }
                         }
@@ -451,7 +566,7 @@ async fn relay_udp_task(
                 match received {
                     Ok(n) => {
                         deadline = tokio::time::Instant::now() + UDP_IDLE;
-                        if let Some(session) = shared.current_session() {
+                        if let Some(session) = shared.session_with_stream(id) {
                             let datagram = buf[..n].to_vec();
                             let _ = session.send_data(id, datagram).await;
                         }
@@ -464,7 +579,7 @@ async fn relay_udp_task(
             }
         }
     }
-    if let Some(session) = shared.current_session() {
+    if let Some(session) = shared.session_with_stream(id) {
         session.sender.try_send(Frame::reset(id));
         session.remove(id);
     }

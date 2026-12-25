@@ -409,8 +409,8 @@ fn full_tunnel_flow_over_ipv6_loopback() {
         serde_json::from_str(&run_ok(&iran, &["status", "--json"])).unwrap();
     assert_eq!(i_status["connected"], false, "{}", i_status);
 
-    // Drop the entry daemon too.
-    guard.0.clear();
+    // Drop the entry daemon too (Guard kills every child still in the list).
+    drop(guard);
     let _ = root;
 }
 
@@ -1148,6 +1148,148 @@ fn tcp_echo_raw(host: &str, port: u16, payload: &[u8]) -> Vec<u8> {
     let mut buf = vec![0u8; payload.len()];
     stream.read_exact(&mut buf).unwrap();
     buf
+}
+
+#[test]
+fn ws_transport_with_pool_survives_reconnect() {
+    if TcpListener::bind((Ipv6Addr::LOCALHOST, 0)).is_err() {
+        eprintln!("IPv6 loopback is not available; skipping e2e test");
+        return;
+    }
+    let root = temp_dir("ws-pool");
+    let iran = root.join("iran");
+    let foreign = root.join("foreign");
+    let entry_port = free_port_v6();
+    let api_iran = free_port_v4();
+    let api_foreign = free_port_v4();
+    let panel_port = free_tcp_udp_port();
+    let _panel = spawn_raw_echo(panel_port, panel_port);
+    std::thread::sleep(Duration::from_millis(200));
+
+    let entry_port_text = entry_port.to_string();
+    let api_iran_text = api_iran.to_string();
+    run_ok(
+        &iran,
+        &[
+            "setup", "--role", "iran", "--public-addr", "::1", "--tunnel-port", &entry_port_text,
+            "--api-port", &api_iran_text, "--no-service",
+        ],
+    );
+    let iran_cfg = std::fs::read_to_string(iran.join("etc").join("config.toml")).unwrap();
+    let token = config_value(&iran_cfg, "token");
+    assert!(!token.is_empty(), "{}", iran_cfg);
+
+    let target: SocketAddr = format!("[::1]:{}", entry_port).parse().unwrap();
+    let proxy = LinkProxy::start(target);
+    let proxy_port = proxy.addr.port().to_string();
+    let api_foreign_text = api_foreign.to_string();
+    run_ok(
+        &foreign,
+        &[
+            "setup", "--role", "foreign", "--server", "::1", "--port", &proxy_port,
+            "--token", &token, "--api-port", &api_foreign_text, "--no-service",
+        ],
+    );
+    let out = run_ok(&foreign, &["setting", "--transport", "ws", "--pool", "2"]);
+    assert!(out.contains("Settings saved"), "{}", out);
+    let cfg = std::fs::read_to_string(foreign.join("etc").join("config.toml")).unwrap();
+    assert!(cfg.contains("transport = \"ws\""), "{}", cfg);
+    assert!(cfg.contains("pool = 2"), "{}", cfg);
+    let text = run_ok(&foreign, &["setting"]);
+    assert!(text.contains(": ws"), "{}", text);
+    assert!(text.contains("2 connection(s)"), "{}", text);
+    // Transport and pool are foreign settings; the Iran server refuses them.
+    let (code, _out, err) = run_cli(&iran, &["setting", "--transport", "ws"]);
+    assert_ne!(code, 0);
+    assert!(err.contains("foreign server"), "{}", err);
+
+    let panel_text = panel_port.to_string();
+    let public_port = free_port_v6();
+    let public_text = public_port.to_string();
+    run_ok(
+        &foreign,
+        &["new", "--name", "wspool", "--local", &panel_text, "--remote", &public_text, "--proto", "both"],
+    );
+
+    let mut guard = Guard(Vec::new());
+    guard.0.push(spawn_daemon(&iran));
+    guard.0.push(spawn_daemon(&foreign));
+    wait_until("ws public port", Duration::from_secs(25), || tcp_open("::1", public_port));
+    wait_until("udp over ws", Duration::from_secs(15), || udp_echo("::1", public_port).is_ok());
+    wait_until("pool has two connections", Duration::from_secs(20), || {
+        let f: serde_json::Value =
+            serde_json::from_str(&run_ok(&foreign, &["status", "--json"])).unwrap();
+        let i: serde_json::Value =
+            serde_json::from_str(&run_ok(&iran, &["status", "--json"])).unwrap();
+        f["connected"] == true
+            && f["sessions"] == 2
+            && f["transport"] == "ws"
+            && f["pool"] == 2
+            && i["connected"] == true
+            && i["sessions"] == 2
+    });
+
+    // 256 KiB through the WebSocket framing (several binary frames each way).
+    let payload: Vec<u8> = (0..256 * 1024).map(|i| (i % 251) as u8).collect();
+    assert!(tcp_echo_raw("::1", public_port, &payload) == payload, "256 KiB over ws differs");
+
+    // 30 parallel TCP connections spread over the two pool connections.
+    let handles: Vec<_> = (0..30)
+        .map(|_| {
+            std::thread::spawn(move || tcp_echo_raw("::1", public_port, b"pool-ping").to_vec())
+        })
+        .collect();
+    for handle in handles {
+        assert_eq!(handle.join().unwrap(), b"pool-ping".to_vec());
+    }
+
+    // A UDP session survives a short cut of the whole pool.
+    let client = UdpSocket::bind((Ipv6Addr::LOCALHOST, 0)).unwrap();
+    client.set_read_timeout(Some(Duration::from_millis(700))).unwrap();
+    let server: SocketAddr = format!("[::1]:{}", public_port).parse().unwrap();
+    let ping = |payload: &[u8]| -> Option<Vec<u8>> {
+        client.send_to(payload, server).ok()?;
+        let mut buf = [0u8; 2048];
+        for _ in 0..3 {
+            match client.recv_from(&mut buf) {
+                Ok((n, from)) if from == server => return Some(buf[..n].to_vec()),
+                _ => {}
+            }
+        }
+        None
+    };
+    assert_eq!(ping(b"before").unwrap(), b"before");
+
+    proxy.cut();
+    std::thread::sleep(Duration::from_millis(1500));
+    proxy.restore();
+
+    let mut after = None;
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(10) {
+        if let Some(reply) = ping(b"after") {
+            after = Some(reply);
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    assert_eq!(
+        after.as_deref(),
+        Some(&b"after"[..]),
+        "UDP session did not survive the ws pool reconnect"
+    );
+
+    wait_until("pool reconnected after the cut", Duration::from_secs(15), || {
+        let f: serde_json::Value =
+            serde_json::from_str(&run_ok(&foreign, &["status", "--json"])).unwrap();
+        let i: serde_json::Value =
+            serde_json::from_str(&run_ok(&iran, &["status", "--json"])).unwrap();
+        f["connected"] == true
+            && f["sessions"] == 2
+            && i["connected"] == true
+            && i["sessions"] == 2
+    });
+    assert_eq!(tcp_echo_raw("::1", public_port, b"after-cut").to_vec(), b"after-cut".to_vec());
 }
 
 #[test]

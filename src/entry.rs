@@ -1,9 +1,10 @@
 //! Entry server (Iran). Runs on the public IPv6 server:
 //!
-//! * accepts ONE multiplexed relay connection on the tunnel port (IPv6),
+//! * accepts one or more multiplexed relay connections on the tunnel port
+//!   (plain TCP or WebSocket, auto-detected),
 //! * opens one public TCP or UDP listener per registered inbound,
-//! * carries every user TCP connection and every UDP session as streams of
-//!   that one connection (`mux.rs`),
+//! * carries every user TCP connection and every UDP session as streams on
+//!   the relay connection pool (`mux.rs`),
 //! * keeps public ports and UDP sessions for a short grace period when the
 //!   relay reconnects, so short outages do not break user sessions.
 
@@ -20,7 +21,8 @@ use tokio::task::AbortHandle;
 use crate::config::{is_valid_name, Config};
 use crate::logger;
 use crate::mux::{self, kind, Frame, MuxSession, StreamEvent};
-use crate::protocol::{self, Control, OpenMeta, RegisterMeta, RegisteredReply, FEATURES, PROTOCOL_VERSION};
+use crate::protocol::{self, Control, OpenMeta, RegisterMeta, RegisteredReply, FEATURES, MIN_PROTOCOL_VERSION, PROTOCOL_VERSION};
+use crate::ws;
 
 /// Public ports and UDP flows stay alive this long after the relay drops.
 const DISCONNECT_GRACE: Duration = Duration::from_secs(6);
@@ -59,16 +61,43 @@ struct FlowRef {
     abort: AbortHandle,
 }
 
+/// What the relay told us in its `hello` message.
+#[derive(Clone, Debug)]
+struct HelloInfo {
+    proto: u32,
+    pool_id: String,
+    index: u32,
+    pool: u32,
+    transport: String,
+}
+
+/// The active relay: one relay process keeps `sessions` connections open.
+struct LinkState {
+    generation: u64,
+    pool_id: String,
+    expected: u32,
+    sessions: Vec<Arc<MuxSession>>,
+}
+
+struct DetachInfo {
+    belonged: bool,
+    remaining: usize,
+    generation: u64,
+}
+
 pub struct EntryShared {
     pub token: String,
     pub version: String,
     pub udp_packet_size: u16,
     next_stream: AtomicU32,
     session_seq: AtomicU64,
+    link_seq: AtomicU64,
+    rr: AtomicU64,
     pub state: Mutex<EntryState>,
-    /// Only one relay session runs at a time.
-    session_lock: tokio::sync::Mutex<()>,
-    current: Mutex<Option<Arc<MuxSession>>>,
+    link: Mutex<Option<LinkState>>,
+    /// Serializes UDP flow resume, so two new connections do not resume the
+    /// same flow twice.
+    resume_lock: tokio::sync::Mutex<()>,
     proxies: Mutex<HashMap<String, ProxyRuntime>>,
     flows: Mutex<HashMap<u32, FlowRef>>,
 }
@@ -81,9 +110,11 @@ impl EntryShared {
             udp_packet_size: cfg.udp_packet_size,
             next_stream: AtomicU32::new(1),
             session_seq: AtomicU64::new(0),
+            link_seq: AtomicU64::new(0),
+            rr: AtomicU64::new(0),
             state: Mutex::new(EntryState::default()),
-            session_lock: tokio::sync::Mutex::new(()),
-            current: Mutex::new(None),
+            link: Mutex::new(None),
+            resume_lock: tokio::sync::Mutex::new(()),
             proxies: Mutex::new(HashMap::new()),
             flows: Mutex::new(HashMap::new()),
         })
@@ -102,19 +133,54 @@ impl EntryShared {
         self.session_seq.fetch_add(1, Ordering::SeqCst) + 1
     }
 
-    fn current_session(&self) -> Option<Arc<MuxSession>> {
-        self.current.lock().unwrap().clone()
+    fn live_sessions(&self) -> Vec<Arc<MuxSession>> {
+        self.link
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|l| l.sessions.clone())
+            .unwrap_or_default()
+    }
+
+    /// Pick the connection of the pool with the fewest open streams. Ties are
+    /// spread round-robin, so short requests use every connection.
+    fn pick_session(&self) -> Option<Arc<MuxSession>> {
+        let live: Vec<Arc<MuxSession>> = self
+            .live_sessions()
+            .into_iter()
+            .filter(|s| !s.sender.is_closed())
+            .collect();
+        if live.is_empty() {
+            return None;
+        }
+        // Prefer a connection whose writer queue has room, but never drop a
+        // new user connection when every queue is full: send() then waits.
+        let open: Vec<&Arc<MuxSession>> = live.iter().filter(|s| !s.sender.is_full()).collect();
+        let sessions: Vec<&Arc<MuxSession>> = if open.is_empty() {
+            live.iter().collect()
+        } else {
+            open
+        };
+        let min = sessions.iter().map(|s| s.stream_count()).min().unwrap_or(0);
+        let best: Vec<&Arc<MuxSession>> = sessions.iter().copied().filter(|s| s.stream_count() == min).collect();
+        let offset = (self.rr.fetch_add(1, Ordering::Relaxed) as usize) % best.len();
+        Some(best[offset].clone())
+    }
+
+    /// The live connection on which stream `id` is bound, if any.
+    fn session_with_stream(&self, id: u32) -> Option<Arc<MuxSession>> {
+        for session in self.live_sessions() {
+            if session.ctx(id).is_some() {
+                return Some(session);
+            }
+        }
+        None
     }
 
     pub fn snapshot(&self) -> serde_json::Value {
         let state = self.state.lock().unwrap();
-        let streams = self
-            .current
-            .lock()
-            .unwrap()
-            .as_ref()
-            .map(|s| s.stream_count())
-            .unwrap_or(0);
+        let sessions = self.live_sessions();
+        let streams: usize = sessions.iter().map(|s| s.stream_count()).sum();
         serde_json::json!({
             "role": "iran",
             "version": self.version,
@@ -122,6 +188,7 @@ impl EntryShared {
             "client": state.client,
             "pending": streams,
             "streams": streams,
+            "sessions": sessions.len(),
             "udp_flows": self.flows.lock().unwrap().len(),
             "proxies": state.proxies.iter().map(|p| serde_json::json!({
                 "name": p.name,
@@ -173,20 +240,90 @@ impl EntryShared {
         }
     }
 
-    /// New relay session is active: keep existing public ports, give the new
-    /// session a clean stream table and re-open existing UDP sessions on it.
-    async fn activate(self: &Arc<Self>, session: &Arc<MuxSession>, peer: SocketAddr) {
-        *self.current.lock().unwrap() = Some(session.clone());
+    /// Attach a new relay connection to the active link. Returns old sessions
+    /// that must be closed (the link was replaced) and whether the link is new.
+    fn attach(&self, session: &Arc<MuxSession>, hello: &HelloInfo, peer: SocketAddr) -> (Vec<Arc<MuxSession>>, bool) {
+        let pool_id = if hello.proto <= 2 || hello.pool_id.is_empty() {
+            format!("legacy-{}", session.id)
+        } else {
+            hello.pool_id.clone()
+        };
+        let expected = if hello.proto >= 3 && hello.pool > 0 {
+            hello.pool.min(crate::config::MAX_POOL)
+        } else {
+            1
+        };
+        let mut link = self.link.lock().unwrap();
+        let same_pool = link.as_ref().map(|l| l.pool_id == pool_id).unwrap_or(false);
+        let mut old = Vec::new();
+        let fresh = !same_pool;
+        if same_pool {
+            let state = link.as_mut().unwrap();
+            state.expected = expected;
+            if !state.sessions.iter().any(|s| s.id == session.id) {
+                state.sessions.push(session.clone());
+            }
+        } else {
+            if let Some(prev) = link.take() {
+                old = prev.sessions;
+            }
+            let generation = self.link_seq.fetch_add(1, Ordering::SeqCst) + 1;
+            *link = Some(LinkState {
+                generation,
+                pool_id: pool_id.clone(),
+                expected,
+                sessions: vec![session.clone()],
+            });
+        }
+        let count = link.as_ref().map(|l| l.sessions.len()).unwrap_or(0);
+        drop(link);
         {
             let mut state = self.state.lock().unwrap();
             state.connected = true;
             state.client = peer.to_string();
         }
-        logger::info(&format!(
-            "entry: relay connected from {} (multiplexed, protocol v{})",
-            peer, PROTOCOL_VERSION
-        ));
+        let transport = if hello.transport.is_empty() { "tcp" } else { hello.transport.as_str() };
+        if fresh {
+            logger::info(&format!(
+                "entry: relay connected from {} (multiplexed, protocol v{}, transport {}, pool {}/{})",
+                peer, hello.proto, transport, count, expected
+            ));
+        } else {
+            logger::info(&format!(
+                "entry: relay connection {}/{} from {} (pool connection {}, protocol v{})",
+                hello.index + 1,
+                expected,
+                peer,
+                count,
+                hello.proto
+            ));
+        }
+        (old, fresh)
+    }
 
+    /// Remove a connection from the active link.
+    fn detach(&self, session: &Arc<MuxSession>) -> DetachInfo {
+        let mut link = self.link.lock().unwrap();
+        let mut info = DetachInfo { belonged: false, remaining: 0, generation: 0 };
+        if let Some(state) = link.as_mut() {
+            info.generation = state.generation;
+            let before = state.sessions.len();
+            state.sessions.retain(|s| s.id != session.id);
+            info.belonged = state.sessions.len() != before;
+            info.remaining = state.sessions.len();
+        }
+        if info.remaining == 0 && info.belonged {
+            let mut state = self.state.lock().unwrap();
+            state.connected = false;
+            state.client.clear();
+        }
+        info
+    }
+
+    /// Re-open every UDP flow that is not bound to a live connection, on any
+    /// live connection of the current link.
+    async fn resume_flows(self: &Arc<Self>) {
+        let _guard = self.resume_lock.lock().await;
         let flows: Vec<(u32, String, u16, u16, mpsc::Sender<StreamEvent>)> = {
             let map = self.flows.lock().unwrap();
             map.iter()
@@ -201,8 +338,14 @@ impl EntryShared {
                 })
                 .collect()
         };
-        let resumed = flows.len();
+        let mut resumed = 0usize;
         for (id, proxy, local_port, remote_port, events_tx) in flows {
+            if self.session_with_stream(id).is_some() {
+                continue;
+            }
+            let Some(session) = self.pick_session() else {
+                break;
+            };
             let meta = OpenMeta {
                 kind: "udp".into(),
                 proxy,
@@ -212,53 +355,31 @@ impl EntryShared {
             };
             let payload = serde_json::to_vec(&meta).unwrap_or_default();
             // OPEN goes first, so the relay binds the session before any DATA.
-            if !session.sender.send(Frame::open(id, payload)).await {
-                break;
+            if session.sender.send(Frame::open(id, payload)).await {
+                session.bind(id, events_tx);
+                resumed += 1;
             }
-            session.bind(id, events_tx);
         }
         if resumed > 0 {
             logger::info(&format!(
-                "entry: {} UDP session(s) resumed on the new connection",
+                "entry: {} UDP session(s) resumed on the relay connection pool",
                 resumed
             ));
         }
     }
 
-    fn deactivate(self: &Arc<Self>, session: &Arc<MuxSession>) {
-        let is_current = {
-            let mut current = self.current.lock().unwrap();
-            let same = current.as_ref().map(|s| s.id) == Some(session.id);
-            if same {
-                *current = None;
-            }
-            same
-        };
-        session.close();
-        if !is_current {
-            return;
-        }
-        {
-            let mut state = self.state.lock().unwrap();
-            state.connected = false;
-            state.client.clear();
-        }
-        logger::info(&format!(
-            "entry: relay disconnected; public ports stay open for {}s",
-            DISCONNECT_GRACE.as_secs()
-        ));
+    fn schedule_close_if_empty(self: &Arc<Self>, generation: u64) {
         let shared = self.clone();
-        let dead_id = session.id;
         tokio::spawn(async move {
             tokio::time::sleep(DISCONNECT_GRACE).await;
             let still_gone = {
-                let current = shared.current.lock().unwrap();
-                match current.as_ref() {
+                let link = shared.link.lock().unwrap();
+                match link.as_ref() {
+                    Some(l) => l.generation == generation && l.sessions.is_empty(),
                     None => true,
-                    Some(active) => active.id == dead_id,
                 }
             };
-            if still_gone && shared.current_session().is_none() {
+            if still_gone {
                 shared.close_all_proxies();
             }
         });
@@ -296,7 +417,7 @@ pub async fn run_entry(cfg: Config) -> Result<(), Box<dyn std::error::Error + Se
     let port = cfg.tunnel_port;
     let listener = TcpListener::bind(SocketAddr::new(bind, port)).await?;
     logger::info(&format!(
-        "entry: tunnel listener on {} (TCP, IPv6 + IPv4, protocol v{})",
+        "entry: tunnel listener on {} (TCP / WS, protocol v{})",
         addr_text(bind, port),
         PROTOCOL_VERSION
     ));
@@ -329,42 +450,66 @@ pub async fn run_entry(cfg: Config) -> Result<(), Box<dyn std::error::Error + Se
     }
 }
 
-/// The tunnel port accepts the relay connection: one JSON handshake line,
-/// then binary mux frames.
-async fn handle_conn(mut stream: TcpStream, peer: SocketAddr, shared: Arc<EntryShared>) {
+/// The tunnel port accepts plain TCP and WebSocket connections.
+/// The first line tells the transport: "GET " = WebSocket, "{" = raw JSON
+/// handshake.
+async fn handle_conn(stream: TcpStream, peer: SocketAddr, shared: Arc<EntryShared>) {
     let _ = stream.set_nodelay(true);
-    let first = match tokio::time::timeout(
+    let mut boxed: ws::BoxStream = Box::new(stream);
+
+    let mut first = match tokio::time::timeout(
         Duration::from_secs(5),
-        protocol::read_line_raw(&mut stream, protocol::MAX_LINE),
+        protocol::read_line_raw(&mut boxed, protocol::MAX_LINE),
     )
     .await
     {
         Ok(Ok(Some(line))) => line,
         _ => return,
     };
+
+    if first.starts_with("GET ") {
+        let headers = match ws::read_request_headers(&mut boxed).await {
+            Ok(headers) => headers,
+            Err(_) => return,
+        };
+        if ws::server_handshake(&mut boxed, &first, &headers).await.is_err() {
+            return;
+        }
+        boxed = Box::new(ws::WsStream::new(boxed, ws::Role::Server));
+        first = match tokio::time::timeout(
+            Duration::from_secs(10),
+            protocol::read_line_raw(&mut boxed, protocol::MAX_LINE),
+        )
+        .await
+        {
+            Ok(Ok(Some(line))) => line,
+            _ => return,
+        };
+    }
+
     let control: Control = match serde_json::from_str(&first) {
         Ok(value) => value,
         Err(_) => return,
     };
-    let Control::Hello { token, role, version, proto } = control else {
+    let Control::Hello { token, role, version, proto, pool_id, index, pool, transport } = control else {
         return;
     };
     if role != "relay" || !protocol::token_eq(&token, &shared.token) {
         logger::warn(&format!("entry: rejected client {} (bad token)", peer));
         let _ = protocol::write_json_line(
-            &mut stream,
+            &mut boxed,
             &Control::Error { error: "authentication failed".into() },
         )
         .await;
         return;
     }
-    if proto != PROTOCOL_VERSION {
+    if proto < MIN_PROTOCOL_VERSION || proto > PROTOCOL_VERSION {
         logger::warn(&format!(
             "entry: client {} uses protocol v{}, this server uses v{}",
             peer, proto, PROTOCOL_VERSION
         ));
         let _ = protocol::write_json_line(
-            &mut stream,
+            &mut boxed,
             &Control::Error {
                 error: format!(
                     "incompatible protocol version: client v{}, server v{}. Update both servers.",
@@ -375,26 +520,37 @@ async fn handle_conn(mut stream: TcpStream, peer: SocketAddr, shared: Arc<EntryS
         .await;
         return;
     }
+    let accepted = proto.min(PROTOCOL_VERSION);
     logger::info(&format!("entry: relay {} accepted (version {})", peer, version));
-    control_session(stream, peer, shared).await;
+    let hello = HelloInfo { proto: accepted, pool_id, index, pool, transport };
+    control_session(boxed, peer, shared, hello).await;
 }
 
-async fn control_session(mut stream: TcpStream, peer: SocketAddr, shared: Arc<EntryShared>) {
-    let _session_guard = shared.session_lock.lock().await;
+async fn control_session(
+    mut stream: ws::BoxStream,
+    peer: SocketAddr,
+    shared: Arc<EntryShared>,
+    hello: HelloInfo,
+) {
     let welcome = Control::Welcome {
         version: shared.version.clone(),
-        proto: PROTOCOL_VERSION,
+        proto: hello.proto,
         udp_packet_size: shared.udp_packet_size,
         features: FEATURES.iter().map(|s| s.to_string()).collect(),
     };
     if protocol::write_json_line(&mut stream, &welcome).await.is_err() {
         return;
     }
-    let (read_half, write_half) = stream.into_split();
+    let (read_half, write_half) = tokio::io::split(stream);
     let (sender, writer_task) = mux::spawn_writer(write_half);
     let mut reader = mux::buffered(read_half);
     let session = MuxSession::new(shared.next_session_id(), sender);
-    shared.activate(&session, peer).await;
+
+    let (old_sessions, _fresh) = shared.attach(&session, &hello, peer);
+    for old in &old_sessions {
+        old.close();
+    }
+    shared.resume_flows().await;
 
     let mut registered: HashSet<String> = HashSet::new();
     loop {
@@ -467,8 +623,26 @@ async fn control_session(mut stream: TcpStream, peer: SocketAddr, shared: Arc<En
         }
     }
 
-    shared.deactivate(&session);
+    let info = shared.detach(&session);
+    // Resume flows of this connection on the rest of the pool before its
+    // stream table is closed.
+    if info.remaining > 0 {
+        shared.resume_flows().await;
+    }
+    session.close();
     writer_task.abort();
+    if info.belonged && info.remaining == 0 {
+        logger::info(&format!(
+            "entry: relay disconnected; public ports stay open for {}s",
+            DISCONNECT_GRACE.as_secs()
+        ));
+        shared.schedule_close_if_empty(info.generation);
+    } else if info.belonged {
+        logger::info(&format!(
+            "entry: one relay connection closed; {} connection(s) still active",
+            info.remaining
+        ));
+    }
 }
 
 async fn register_proxy(shared: &Arc<EntryShared>, meta: RegisterMeta) -> RegisteredReply {
@@ -621,7 +795,7 @@ async fn tcp_proxy_loop(
         let shared = shared.clone();
         let name = name.clone();
         tokio::spawn(async move {
-            let Some(session) = shared.current_session() else {
+            let Some(session) = shared.pick_session() else {
                 return;
             };
             let id = shared.next_stream_id();
@@ -673,7 +847,7 @@ async fn udp_proxy_loop(
             // Larger than the configured UDP packet size: drop the datagram.
             continue;
         }
-        let Some(session) = shared.current_session() else {
+        let Some(session) = shared.pick_session() else {
             continue;
         };
         let data = buf[..n].to_vec();
@@ -760,7 +934,7 @@ async fn udp_flow_task(
                         deadline = tokio::time::Instant::now() + UDP_IDLE;
                         let len = datagram.len();
                         if socket.send_to(&datagram, peer).await.is_ok() {
-                            if let Some(session) = shared.current_session() {
+                            if let Some(session) = shared.session_with_stream(id) {
                                 session.credit(id, len).await;
                             }
                         }
@@ -772,7 +946,7 @@ async fn udp_flow_task(
                 match message {
                     Some(datagram) => {
                         deadline = tokio::time::Instant::now() + UDP_IDLE;
-                        if let Some(session) = shared.current_session() {
+                        if let Some(session) = shared.session_with_stream(id) {
                             let _ = session.send_data(id, datagram).await;
                         }
                     }
@@ -783,7 +957,7 @@ async fn udp_flow_task(
     }
     shared.flows.lock().unwrap().remove(&id);
     flows.lock().unwrap().remove(&peer);
-    if let Some(session) = shared.current_session() {
+    if let Some(session) = shared.session_with_stream(id) {
         session.sender.try_send(Frame::reset(id));
         session.remove(id);
     }

@@ -13,6 +13,7 @@ mod relay;
 mod service;
 mod tune;
 mod util;
+mod ws;
 
 use clap::{Args, Parser, Subcommand};
 
@@ -226,6 +227,12 @@ pub struct SettingArgs {
     pub api_port: Option<u16>,
     #[arg(long)]
     pub udp_packet_size: Option<u16>,
+    /// Transport between the servers: tcp or ws (foreign server)
+    #[arg(long)]
+    pub transport: Option<String>,
+    /// Number of parallel connections between the servers (1-8, foreign server)
+    #[arg(long)]
+    pub pool: Option<u32>,
 }
 
 #[derive(Args, Debug, Clone)]
