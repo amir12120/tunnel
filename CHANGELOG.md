@@ -1,5 +1,10 @@
 # Changelog
 
+## v1.1.1
+
+* Menu on the foreign server: option 10 (Edit settings) now also asks for the transport (`tcp` or `ws`) and the connection pool size (1-8). The current values are the defaults, so Enter keeps them. After saving, the menu restarts the service and prints the new transport and pool. The Iran menu is unchanged.
+* Docs (English and Persian): the transport and pool bullets now mention the menu option.
+
 ## v1.1.0
 
 * **WebSocket transport (`ws`)**: set it on the foreign server with `tunnel setting --transport tcp|ws` (default `tcp`). The Iran server auto-detects TCP or WebSocket on the same tunnel port (`GET ` = WebSocket, `{` = raw handshake). Our own RFC 6455 implementation in `src/ws.rs` (sha1, handshake client/server, binary frames, masking, ping→pong), no external WebSocket library.

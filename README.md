@@ -20,8 +20,8 @@ User --TCP/UDP--> Iran entry server (:public_port, IPv6 listener)
 * One **tunnel** is one panel inbound: a name, a panel port, a public port on Iran and a protocol (`tcp`, `udp` or `both`).
   A tunnel with `proto = "both"` opens the **same public port for TCP and UDP at the same time**.
 * No limit on the number of inbounds (up to 5000 per server). A port can be reused across protocols.
-* **Multiplexed pool**: one or more connections between the two servers carry every service; there is no separate connection between the servers for each user connection or each tunnel (`src/mux.rs`). `tunnel setting --pool N` (1-8, default 1) keeps N connections open; the Iran server puts each new stream on the least loaded one.
-* **Transport**: plain **TCP** (default) or our own **WebSocket** (`ws`, RFC 6455, `src/ws.rs`, no external WebSocket library). Both use the same tunnel port: the Iran server detects `GET ` (WebSocket) or `{` (raw JSON handshake). Set it on the foreign server with `tunnel setting --transport ws`.
+* **Multiplexed pool**: one or more connections between the two servers carry every service; there is no separate connection between the servers for each user connection or each tunnel (`src/mux.rs`). `tunnel setting --pool N` (1-8, default 1) or menu option 10 (Edit settings) keeps N connections open; the Iran server puts each new stream on the least loaded one.
+* **Transport**: plain **TCP** (default) or our own **WebSocket** (`ws`, RFC 6455, `src/ws.rs`, no external WebSocket library). Both use the same tunnel port: the Iran server detects `GET ` (WebSocket) or `{` (raw JSON handshake). Set it on the foreign server with `tunnel setting --transport ws` or in the menu with option 10 (Edit settings).
 * **TCP**: each user connection is a stream in that multiplexed connection; data is copied in 16 KB frames, `TCP_NODELAY`, no TLS wrapper.
 * **UDP**: real datagram model. Each datagram keeps its boundary (one frame per datagram, never a byte stream). Each user address gets a session with a 120 s idle timeout (max 100 000 sessions per UDP inbound).
 * **Backpressure**: every stream and UDP session has a 1 MiB byte window per direction. A sender waits when its window is used up; queues are bounded (128 frames to the writer, 256 events per stream). Slow sockets push back on senders, so RAM does not grow without limit under load.
@@ -230,5 +230,5 @@ cargo test --locked               # unit tests + tests/e2e.rs (real binary, IPv6
 bash tests/smoke.sh               # Linux smoke test with a fake panel (used by "Deploy Smoke Tests")
 ```
 
-Release assets (`v1.1.0`): `tunnel-1.1.0-x86_64-unknown-linux-gnu.tar.gz`, `tunnel-1.1.0-aarch64-unknown-linux-gnu.tar.gz`, `tunnel-1.1.0-checksums.txt`.
+Release assets (`v1.1.1`): `tunnel-1.1.1-x86_64-unknown-linux-gnu.tar.gz`, `tunnel-1.1.1-aarch64-unknown-linux-gnu.tar.gz`, `tunnel-1.1.1-checksums.txt`.
 The `Release` workflow builds them; `Deploy Smoke Tests` runs unit tests, the installer check on Linux and the IPv6 smoke test on every push to `main`.

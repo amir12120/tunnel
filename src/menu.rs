@@ -246,11 +246,29 @@ fn menu_settings(cfg: &mut Config) {
     if !token.is_empty() {
         cfg.token = token;
     }
+    if cfg.role == "foreign" {
+        println!(
+            "Current transport: {} (the Iran server accepts tcp and ws on the same port).",
+            cfg.transport
+        );
+        cfg.transport = prompt_choice("Transport", &config::TRANSPORTS, &cfg.transport)
+            .unwrap_or_else(|_| cfg.transport.clone());
+        let max_pool = config::MAX_POOL as u16;
+        let pool = prompt_int(
+            &format!("Connection pool (1-{})", max_pool),
+            cfg.pool.clamp(1, config::MAX_POOL) as u16,
+        )
+        .unwrap_or(cfg.pool.min(config::MAX_POOL) as u16);
+        cfg.pool = (pool as u32).clamp(1, config::MAX_POOL);
+    }
     if let Err(e) = commands::reload(cfg, true) {
         println!("  {}", e);
         return;
     }
     println!("Settings saved. tunnel port {}, token {} characters.", cfg.tunnel_port, cfg.token.len());
+    if cfg.role == "foreign" {
+        println!("Transport {}, pool {} connection(s).", cfg.transport, cfg.pool);
+    }
     if cfg.role == "iran" {
         println!("The foreign server needs the same settings. Copy the new pairing code with option 11.");
         if let Ok(text) = cfg.make_pair() {
@@ -404,7 +422,7 @@ pub fn menu() -> i32 {
                 ("stop", "Stop"),
                 ("restart", "Restart"),
                 ("logs", "Logs"),
-                ("settings", "Edit settings (peer, port, token)"),
+                ("settings", "Edit settings (peer, port, token, transport, pool)"),
                 ("pair", "Connect with pairing code"),
                 ("tune", "Network tuning (BBR, sysctl, MTU)"),
                 ("config", "Show config file"),

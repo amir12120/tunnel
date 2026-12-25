@@ -616,13 +616,17 @@ fn menu_lists_options_and_manages_tunnels() {
     assert!(cfg.contains("remote_port = 2053"), "{}", cfg);
     assert!(cfg.contains("proto = \"tcp\""), "{}", cfg);
 
-    // Settings from the menu: option 10, port 7443, new address, new token, then exit.
-    let out = pipe_menu(&foreign, "10\n7443\n2001:db8::55\nnewtoken123\n0\n");
+    // Settings from the menu: option 10, port 7443, new address, new token,
+    // transport ws, pool 3, then exit.
+    let out = pipe_menu(&foreign, "10\n7443\n2001:db8::55\nnewtoken123\nws\n3\n0\n");
     assert!(out.contains("Settings saved"), "{}", out);
+    assert!(out.contains("Transport ws, pool 3 connection(s)."), "{}", out);
     let cfg = std::fs::read_to_string(foreign.join("etc").join("config.toml")).unwrap();
     assert!(cfg.contains("tunnel_port = 7443"), "{}", cfg);
     assert!(cfg.contains("foreign_addr = \"2001:db8::55\""), "{}", cfg);
     assert!(cfg.contains("newtoken123"), "{}", cfg);
+    assert!(cfg.contains("transport = \"ws\""), "{}", cfg);
+    assert!(cfg.contains("pool = 3"), "{}", cfg);
 
     // Delete tunnel from the menu: option 4, vless, y.
     let out = pipe_menu(&foreign, "4\nvless\ny\n0\n");
