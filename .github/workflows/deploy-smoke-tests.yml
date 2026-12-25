@@ -35,7 +35,12 @@ jobs:
       - name: Build
         run: cargo build --release --locked
       - name: Unit and end-to-end tests
-        run: cargo test --locked
+        run: |
+          cargo test --locked --bin tunnel
+          # One end-to-end test at a time: the tests start real daemons and
+          # echo servers, and running all of them on a shared runner hit the
+          # port and UDP wait timeouts.
+          cargo test --locked --test e2e -- --test-threads=1
 
   install:
     name: Installer on Linux (asset download, setup, commands)
