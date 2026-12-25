@@ -396,12 +396,23 @@ fn menu_tune(cfg: &mut Config) {
 
 fn show_config(cfg: &Config) {
     println!();
+    // Config files from older versions do not have the transport and pool keys.
+    // Write the active values back so the file shows all settings.
+    if !cfg.role.is_empty() {
+        let _ = cfg.save();
+    }
     println!("==> {} <==", Config::path().display());
     match std::fs::read_to_string(Config::path()) {
         Ok(text) => print!("{}", text),
         Err(_) => println!("(no config file yet)"),
     }
     println!();
+    if cfg.role == "foreign" {
+        println!(
+            "Transport: {} | Pool: {} connection(s).",
+            cfg.transport, cfg.pool
+        );
+    }
     println!("Token length: {} characters. Role: {}.", cfg.token.len(), cfg.role);
 }
 

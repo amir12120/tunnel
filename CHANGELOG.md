@@ -1,5 +1,10 @@
 # Changelog
 
+## v1.1.4
+
+* Menu: option 13 (Show config file) on the foreign server now writes the active transport and pool into an old config file and shows them. Config files from versions before v1.1.1 had no `transport` and `pool` keys; the relay still used the defaults (`ws`, pool 2), but the file did not show them. To change them, use option 10 (Edit settings).
+* Update: `tunnel update` writes the active transport and pool into an old config file too.
+
 ## v1.1.3
 
 * Default transport is now `ws` (WebSocket) and the default connection pool is 2. Existing config files keep their values. The Iran server still accepts TCP and WebSocket on the same tunnel port, so no change is needed there.

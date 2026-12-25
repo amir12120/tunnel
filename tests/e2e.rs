@@ -638,6 +638,21 @@ fn menu_lists_options_and_manages_tunnels() {
     let out = pipe_menu(&foreign, "99\n0\n");
     assert!(out.contains("Unknown option"), "{}", out);
 
+    // An old config file without transport and pool keys: option 13 adds them.
+    let cfg_path = foreign.join("etc").join("config.toml");
+    let old_cfg: String = std::fs::read_to_string(&cfg_path)
+        .unwrap()
+        .lines()
+        .filter(|line| !line.starts_with("transport") && !line.starts_with("pool"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(!old_cfg.contains("transport = "), "{}", old_cfg);
+    std::fs::write(&cfg_path, format!("{}\n", old_cfg)).unwrap();
+    let out = pipe_menu(&foreign, "13\n0\n");
+    assert!(out.contains("transport = \"ws\""), "{}", out);
+    assert!(out.contains("pool = 2"), "{}", out);
+    assert!(out.contains("Transport: ws | Pool: 2 connection(s)."), "{}", out);
+
     // Option 1 status, option 5 list, option 9 logs and option 13 config view.
     let out = pipe_menu(&foreign, "1\n5\n9\n13\n0\n");
     assert!(out.contains("Foreign panel server"), "{}", out);

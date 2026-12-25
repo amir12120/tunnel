@@ -10,7 +10,7 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
-  VERSION: v1.1.3
+  VERSION: v1.1.4
 
 jobs:
   unit:
@@ -101,7 +101,7 @@ jobs:
           import json
           data = json.load(open("/tmp/status.json"))
           assert data["role"] == "iran", data
-          assert data["version"] == "1.1.3", data
+          assert data["version"] == "1.1.4", data
           assert data["public_addr"] == "2001:db8::1", data
           print("status ok")
           PY

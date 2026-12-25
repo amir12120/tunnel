@@ -1176,7 +1176,19 @@ pub fn cmd_update(args: &UpdateArgs) -> i32 {
             logger::warn("The binary is updated, but the service did not restart. Run: sudo tunnel restart");
         }
     }
+    let cfg = Config::load();
+    if !cfg.role.is_empty() {
+        if let Err(e) = cfg.save() {
+            logger::warn(&format!("The config file was not rewritten: {}", e));
+        }
+    }
     println!("Updated to {}.", tag);
+    if cfg.role == "foreign" {
+        println!(
+            "Config file: transport {}, pool {} connection(s).",
+            cfg.transport, cfg.pool
+        );
+    }
     0
 }
 
