@@ -1,5 +1,10 @@
 # Changelog
 
+## v1.1.2
+
+* Fix a race in the Iran entry server with a connection pool: when two pool connections sent their inbound list at the same time, both could pass the "already open" check. The second one then aborted the running public listener of the first one and its own bind could fail, so a public port (often UDP) stayed closed. Inbound registration and removal now run one at a time under a lock.
+* CI: the end-to-end tests run one at a time, because running them together on a shared runner hit the port and UDP wait timeouts.
+
 ## v1.1.1
 
 * Menu on the foreign server: option 10 (Edit settings) now also asks for the transport (`tcp` or `ws`) and the connection pool size (1-8). The current values are the defaults, so Enter keeps them. After saving, the menu restarts the service and prints the new transport and pool. The Iran menu is unchanged.

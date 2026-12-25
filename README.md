@@ -230,5 +230,5 @@ cargo test --locked               # unit tests + tests/e2e.rs (real binary, IPv6
 bash tests/smoke.sh               # Linux smoke test with a fake panel (used by "Deploy Smoke Tests")
 ```
 
-Release assets (`v1.1.1`): `tunnel-1.1.1-x86_64-unknown-linux-gnu.tar.gz`, `tunnel-1.1.1-aarch64-unknown-linux-gnu.tar.gz`, `tunnel-1.1.1-checksums.txt`.
+Release assets (`v1.1.2`): `tunnel-1.1.2-x86_64-unknown-linux-gnu.tar.gz`, `tunnel-1.1.2-aarch64-unknown-linux-gnu.tar.gz`, `tunnel-1.1.2-checksums.txt`.
 The `Release` workflow builds them; `Deploy Smoke Tests` runs unit tests, the installer check on Linux and the IPv6 smoke test on every push to `main`.

@@ -98,6 +98,10 @@ pub struct EntryShared {
     /// Serializes UDP flow resume, so two new connections do not resume the
     /// same flow twice.
     resume_lock: tokio::sync::Mutex<()>,
+    /// Serializes inbound registration: pool connections register the same
+    /// inbound list at the same time, and the check-then-bind must not run
+    /// twice for the same name (the loser would abort the live listener).
+    register_lock: tokio::sync::Mutex<()>,
     proxies: Mutex<HashMap<String, ProxyRuntime>>,
     flows: Mutex<HashMap<u32, FlowRef>>,
 }
@@ -115,6 +119,7 @@ impl EntryShared {
             state: Mutex::new(EntryState::default()),
             link: Mutex::new(None),
             resume_lock: tokio::sync::Mutex::new(()),
+            register_lock: tokio::sync::Mutex::new(()),
             proxies: Mutex::new(HashMap::new()),
             flows: Mutex::new(HashMap::new()),
         })
@@ -588,7 +593,7 @@ async fn control_session(
                 }
             }
             kind::REGISTER_END => {
-                finish_registration(&shared, &registered);
+                finish_registration(&shared, &registered).await;
             }
             kind::DATA => {
                 let delivered = match session.ctx(frame.stream) {
@@ -646,6 +651,7 @@ async fn control_session(
 }
 
 async fn register_proxy(shared: &Arc<EntryShared>, meta: RegisterMeta) -> RegisteredReply {
+    let _guard = shared.register_lock.lock().await;
     let name = meta.name.clone();
     let valid = is_valid_name(&name)
         && matches!(meta.proto.as_str(), "tcp" | "udp")
@@ -722,7 +728,8 @@ async fn register_proxy(shared: &Arc<EntryShared>, meta: RegisterMeta) -> Regist
 
 /// The relay sent its complete inbound list: close public ports that are no
 /// longer registered (edited or deleted tunnels).
-fn finish_registration(shared: &Arc<EntryShared>, registered: &HashSet<String>) {
+async fn finish_registration(shared: &Arc<EntryShared>, registered: &HashSet<String>) {
+    let _guard = shared.register_lock.lock().await;
     let stale: Vec<String> = {
         let proxies = shared.proxies.lock().unwrap();
         proxies
