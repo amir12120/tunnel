@@ -10,8 +10,9 @@
 //! Flow control: every stream has a byte window (`STREAM_WINDOW`). A sender
 //! reserves bytes before it queues a DATA frame; the receiver gives the bytes
 //! back with a WINDOW frame after it wrote them to the local socket or sent
-//! the UDP datagram. Queues are bounded, so slow sockets push back on the
-//! senders instead of growing memory.
+//! the UDP datagram. The send window also bounds the bytes waiting in the
+//! per-stream event queue, so slow sockets push back on the senders instead
+//! of growing memory.
 
 use std::collections::HashMap;
 use std::io;
@@ -31,8 +32,6 @@ pub const TCP_CHUNK: usize = 16 * 1024;
 pub const STREAM_WINDOW: u32 = 1 << 20;
 /// Bound of the frame queue to the writer task (frames).
 pub const WRITE_QUEUE: usize = 128;
-/// Bound of the incoming event queue of one stream (events).
-pub const EVENT_QUEUE: usize = 256;
 pub const HEARTBEAT: Duration = Duration::from_secs(10);
 pub const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(35);
 
@@ -292,7 +291,11 @@ pub enum StreamEvent {
 
 /// One stream inside one connection.
 pub struct StreamCtx {
-    pub events_tx: mpsc::Sender<StreamEvent>,
+    /// Unbounded on purpose: the send window bounds the bytes in flight
+    /// (STREAM_WINDOW per stream), so this queue is bounded by that window.
+    /// The connection reader must never wait on one stream, or it could stop
+    /// reading WINDOW frames for the other direction.
+    pub events_tx: mpsc::UnboundedSender<StreamEvent>,
     pub window: Arc<Window>,
 }
 
@@ -340,7 +343,7 @@ impl MuxSession {
     }
 
     /// Register a stream with a new receive queue and a fresh send window.
-    pub fn bind(&self, id: u32, events_tx: mpsc::Sender<StreamEvent>) -> Arc<StreamCtx> {
+    pub fn bind(&self, id: u32, events_tx: mpsc::UnboundedSender<StreamEvent>) -> Arc<StreamCtx> {
         let ctx = Arc::new(StreamCtx { events_tx, window: Window::new(STREAM_WINDOW) });
         self.streams.insert(id, ctx.clone());
         ctx
@@ -400,54 +403,71 @@ pub async fn bridge_tcp(
     socket: TcpStream,
     session: Arc<MuxSession>,
     id: u32,
-    mut events: mpsc::Receiver<StreamEvent>,
+    mut events: mpsc::UnboundedReceiver<StreamEvent>,
 ) {
     let _ = socket.set_nodelay(true);
     let (mut reader, mut writer) = socket.into_split();
     let mut buf = vec![0u8; TCP_CHUNK];
+    // The two directions run as separate futures. Waiting for window credit
+    // on the send side must not stop this task from writing received DATA to
+    // the local socket, and a slow local write must not stop the read side.
+    let read_side = async {
+        loop {
+            match reader.read(&mut buf).await {
+                Ok(0) => {
+                    let _ = session.sender.send(Frame::fin(id)).await;
+                    return Ok::<(), ()>(());
+                }
+                Ok(n) => {
+                    let data = buf[..n].to_vec();
+                    if !session.send_data(id, data).await {
+                        return Err(());
+                    }
+                }
+                Err(_) => return Err(()),
+            }
+        }
+    };
+    let write_side = async {
+        loop {
+            match events.recv().await {
+                Some(StreamEvent::Data(data)) => {
+                    if writer.write_all(&data).await.is_err() {
+                        return Err(());
+                    }
+                    session.credit(id, data.len()).await;
+                }
+                Some(StreamEvent::Fin) | None => {
+                    let _ = writer.shutdown().await;
+                    return Ok(());
+                }
+                Some(StreamEvent::Reset) => return Err(()),
+            }
+        }
+    };
+    tokio::pin!(read_side);
+    tokio::pin!(write_side);
     let mut read_done = false;
     let mut write_done = false;
-    loop {
-        if read_done && write_done {
-            break;
-        }
+    let mut failed = false;
+    while !(read_done && write_done) && !failed {
         tokio::select! {
-            result = reader.read(&mut buf), if !read_done => {
-                match result {
-                    Ok(0) => {
-                        read_done = true;
-                        let _ = session.sender.send(Frame::fin(id)).await;
-                    }
-                    Ok(n) => {
-                        let data = buf[..n].to_vec();
-                        if !session.send_data(id, data).await {
-                            let _ = session.sender.try_send(Frame::reset(id));
-                            break;
-                        }
-                    }
-                    Err(_) => {
-                        let _ = session.sender.try_send(Frame::reset(id));
-                        break;
-                    }
+            result = &mut read_side, if !read_done => {
+                read_done = true;
+                if result.is_err() {
+                    failed = true;
                 }
             }
-            event = events.recv(), if !write_done => {
-                match event {
-                    Some(StreamEvent::Data(data)) => {
-                        if writer.write_all(&data).await.is_err() {
-                            let _ = session.sender.try_send(Frame::reset(id));
-                            break;
-                        }
-                        session.credit(id, data.len()).await;
-                    }
-                    Some(StreamEvent::Fin) | None => {
-                        write_done = true;
-                        let _ = writer.shutdown().await;
-                    }
-                    Some(StreamEvent::Reset) => break,
+            result = &mut write_side, if !write_done => {
+                write_done = true;
+                if result.is_err() {
+                    failed = true;
                 }
             }
         }
+    }
+    if failed {
+        let _ = session.sender.try_send(Frame::reset(id));
     }
 }
 

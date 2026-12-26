@@ -33,7 +33,7 @@ const UDP_IDLE: Duration = Duration::from_secs(120);
 const RECONNECT_DELAY: Duration = Duration::from_millis(1000);
 
 struct RelayUdp {
-    events_tx: mpsc::Sender<StreamEvent>,
+    events_tx: mpsc::UnboundedSender<StreamEvent>,
 }
 
 pub struct RelayShared {
@@ -186,6 +186,7 @@ async fn worker(
     pool: u32,
     transport: &'static str,
 ) {
+    let mut ws_refusals: u32 = 0;
     loop {
         let legacy = shared.legacy.load(Ordering::SeqCst);
         if legacy && index > 0 {
@@ -195,6 +196,9 @@ async fn worker(
         }
         let proto_req = if legacy { 2 } else { PROTOCOL_VERSION };
         let use_pool = if legacy { 1 } else { pool };
+        // A protocol v2 entry has no WebSocket support: use one plain TCP
+        // connection for the fallback.
+        let transport = if legacy { "tcp" } else { transport };
         match connect_session(
             &cfg,
             entry,
@@ -207,20 +211,41 @@ async fn worker(
         )
         .await
         {
-            Ok(()) => logger::warn(&format!(
-                "relay: connection {}/{} closed; reconnecting",
-                index + 1,
-                use_pool
-            )),
+            Ok(()) => {
+                ws_refusals = 0;
+                logger::warn(&format!(
+                    "relay: connection {}/{} closed; reconnecting",
+                    index + 1,
+                    use_pool
+                ));
+            }
             Err(e) => {
                 let text = e.to_string();
                 if !legacy && text.contains("incompatible protocol version") {
                     shared.legacy.store(true, Ordering::SeqCst);
-                    logger::warn(&format!(
-                        "relay: entry server uses protocol v2; using one {} connection",
-                        transport
-                    ));
+                    logger::warn(
+                        "relay: entry server is protocol v2; using one tcp connection",
+                    );
+                } else if !legacy && transport == "ws" && ws_refused(&text) {
+                    // A short network cut also closes the WebSocket handshake.
+                    // Switch to protocol v2 over TCP only after several
+                    // refusals in a row, like an old entry without WebSocket.
+                    ws_refusals += 1;
+                    if ws_refusals >= 3 {
+                        shared.legacy.store(true, Ordering::SeqCst);
+                        logger::warn(
+                            "relay: entry server is protocol v2 (no WebSocket); using one tcp connection",
+                        );
+                    } else {
+                        logger::warn(&format!(
+                            "relay: connection {}/{} failed: {}; reconnecting",
+                            index + 1,
+                            use_pool,
+                            e
+                        ));
+                    }
                 } else {
+                    ws_refusals = 0;
                     logger::warn(&format!(
                         "relay: connection {}/{} failed: {}; reconnecting",
                         index + 1,
@@ -232,6 +257,12 @@ async fn worker(
         }
         tokio::time::sleep(RECONNECT_DELAY).await;
     }
+}
+
+/// The entry closed or refused the WebSocket upgrade. An old (protocol v2)
+/// entry does this, because it only speaks plain TCP.
+fn ws_refused(text: &str) -> bool {
+    text.contains("websocket") && !text.contains("timeout")
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -341,7 +372,8 @@ async fn connect_session(
                 kind::OPEN => {
                     let meta: OpenMeta = match serde_json::from_slice(&frame.payload) {
                         Ok(value) => value,
-                        Err(_) => {
+                        Err(e) => {
+                            logger::warn(&format!("relay: bad OPEN for stream {}: {}", frame.stream, e));
                             session.sender.try_send(Frame::reset(frame.stream));
                             continue;
                         }
@@ -350,11 +382,7 @@ async fn connect_session(
                 }
                 kind::DATA => {
                     let delivered = match session.ctx(frame.stream) {
-                        Some(ctx) => ctx
-                            .events_tx
-                            .send(StreamEvent::Data(frame.payload))
-                            .await
-                            .is_ok(),
+                        Some(ctx) => ctx.events_tx.send(StreamEvent::Data(frame.payload)).is_ok(),
                         None => false,
                     };
                     if !delivered {
@@ -370,12 +398,12 @@ async fn connect_session(
                 }
                 kind::FIN => {
                     if let Some(ctx) = session.ctx(frame.stream) {
-                        let _ = ctx.events_tx.send(StreamEvent::Fin).await;
+                        let _ = ctx.events_tx.send(StreamEvent::Fin);
                     }
                 }
                 kind::RESET => {
                     if let Some(ctx) = session.ctx(frame.stream) {
-                        let _ = ctx.events_tx.send(StreamEvent::Reset).await;
+                        let _ = ctx.events_tx.send(StreamEvent::Reset);
                         session.remove(frame.stream);
                     }
                 }
@@ -434,7 +462,7 @@ fn open_stream(session: Arc<MuxSession>, shared: Arc<RelayShared>, id: u32, meta
     let existing_udp = shared.udp.lock().unwrap().get(&id).map(|u| u.events_tx.clone());
     match meta.kind.as_str() {
         "tcp" => {
-            let (events_tx, events_rx) = mpsc::channel::<StreamEvent>(mux::EVENT_QUEUE);
+            let (events_tx, events_rx) = mpsc::unbounded_channel::<StreamEvent>();
             session.bind(id, events_tx);
             tokio::spawn(relay_tcp_task(session, shared, id, meta, events_rx));
         }
@@ -444,7 +472,7 @@ fn open_stream(session: Arc<MuxSession>, shared: Arc<RelayShared>, id: u32, meta
                 session.bind(id, tx);
                 return;
             }
-            let (events_tx, events_rx) = mpsc::channel::<StreamEvent>(mux::EVENT_QUEUE);
+            let (events_tx, events_rx) = mpsc::unbounded_channel::<StreamEvent>();
             shared
                 .udp
                 .lock()
@@ -471,7 +499,7 @@ async fn relay_tcp_task(
     shared: Arc<RelayShared>,
     id: u32,
     meta: OpenMeta,
-    events_rx: mpsc::Receiver<StreamEvent>,
+    events_rx: mpsc::UnboundedReceiver<StreamEvent>,
 ) {
     shared.bump(&meta.proxy, true);
     let panel = timeout(
@@ -514,7 +542,7 @@ async fn relay_udp_task(
     id: u32,
     proxy: String,
     local_port: u16,
-    mut events: mpsc::Receiver<StreamEvent>,
+    mut events: mpsc::UnboundedReceiver<StreamEvent>,
 ) {
     shared.bump(&proxy, true);
     let socket = match UdpSocket::bind(("127.0.0.1", 0)).await {

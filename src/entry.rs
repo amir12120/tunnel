@@ -57,7 +57,7 @@ struct FlowRef {
     proxy: String,
     local_port: u16,
     remote_port: u16,
-    events_tx: mpsc::Sender<StreamEvent>,
+    events_tx: mpsc::UnboundedSender<StreamEvent>,
     abort: AbortHandle,
 }
 
@@ -166,8 +166,18 @@ impl EntryShared {
         } else {
             open
         };
-        let min = sessions.iter().map(|s| s.stream_count()).min().unwrap_or(0);
-        let best: Vec<&Arc<MuxSession>> = sessions.iter().copied().filter(|s| s.stream_count() == min).collect();
+        // Count every candidate once: another task may add or remove a stream
+        // at the same time, and a second count could make `best` empty.
+        let counted: Vec<(&Arc<MuxSession>, usize)> = sessions
+            .iter()
+            .map(|s| (*s, s.stream_count()))
+            .collect();
+        let min = counted.iter().map(|(_, n)| *n).min().unwrap_or(0);
+        let best: Vec<&Arc<MuxSession>> = counted
+            .iter()
+            .filter(|(_, n)| *n == min)
+            .map(|(s, _)| *s)
+            .collect();
         let offset = (self.rr.fetch_add(1, Ordering::Relaxed) as usize) % best.len();
         Some(best[offset].clone())
     }
@@ -329,7 +339,7 @@ impl EntryShared {
     /// live connection of the current link.
     async fn resume_flows(self: &Arc<Self>) {
         let _guard = self.resume_lock.lock().await;
-        let flows: Vec<(u32, String, u16, u16, mpsc::Sender<StreamEvent>)> = {
+        let flows: Vec<(u32, String, u16, u16, mpsc::UnboundedSender<StreamEvent>)> = {
             let map = self.flows.lock().unwrap();
             map.iter()
                 .map(|(id, flow)| {
@@ -597,11 +607,7 @@ async fn control_session(
             }
             kind::DATA => {
                 let delivered = match session.ctx(frame.stream) {
-                    Some(ctx) => ctx
-                        .events_tx
-                        .send(StreamEvent::Data(frame.payload))
-                        .await
-                        .is_ok(),
+                    Some(ctx) => ctx.events_tx.send(StreamEvent::Data(frame.payload)).is_ok(),
                     None => false,
                 };
                 if !delivered {
@@ -615,12 +621,12 @@ async fn control_session(
             }
             kind::FIN => {
                 if let Some(ctx) = session.ctx(frame.stream) {
-                    let _ = ctx.events_tx.send(StreamEvent::Fin).await;
+                    let _ = ctx.events_tx.send(StreamEvent::Fin);
                 }
             }
             kind::RESET => {
                 if let Some(ctx) = session.ctx(frame.stream) {
-                    let _ = ctx.events_tx.send(StreamEvent::Reset).await;
+                    let _ = ctx.events_tx.send(StreamEvent::Reset);
                     session.remove(frame.stream);
                 }
             }
@@ -803,10 +809,11 @@ async fn tcp_proxy_loop(
         let name = name.clone();
         tokio::spawn(async move {
             let Some(session) = shared.pick_session() else {
+                logger::warn(&format!("entry: no live relay session for {}", name));
                 return;
             };
             let id = shared.next_stream_id();
-            let (events_tx, events_rx) = mpsc::channel::<StreamEvent>(mux::EVENT_QUEUE);
+            let (events_tx, events_rx) = mpsc::unbounded_channel::<StreamEvent>();
             // Bind before OPEN, so an early answer from the relay finds the stream.
             session.bind(id, events_tx);
             let meta = OpenMeta {
@@ -818,6 +825,7 @@ async fn tcp_proxy_loop(
             };
             let payload = serde_json::to_vec(&meta).unwrap_or_default();
             if !session.sender.send(Frame::open(id, payload)).await {
+                logger::warn(&format!("entry: OPEN send failed for {} stream {}", name, id));
                 session.remove(id);
                 return;
             }
@@ -878,7 +886,7 @@ async fn udp_proxy_loop(
             resume: false,
         };
         let payload = serde_json::to_vec(&meta).unwrap_or_default();
-        let (events_tx, events_rx) = mpsc::channel::<StreamEvent>(mux::EVENT_QUEUE);
+        let (events_tx, events_rx) = mpsc::unbounded_channel::<StreamEvent>();
         // OPEN first, then bind: the flow task does not exist yet.
         if !session.sender.send(Frame::open(id, payload)).await {
             continue;
@@ -923,7 +931,7 @@ async fn udp_flow_task(
     peer: SocketAddr,
     id: u32,
     mut user_rx: mpsc::Receiver<Vec<u8>>,
-    mut events_rx: mpsc::Receiver<StreamEvent>,
+    mut events_rx: mpsc::UnboundedReceiver<StreamEvent>,
     name: String,
     flows: UdpFlows,
     shared: Arc<EntryShared>,

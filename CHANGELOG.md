@@ -1,5 +1,13 @@
 # Changelog
 
+## v1.1.5
+
+* Fix a crash in the Iran entry server with a connection pool: when two streams changed the pool counts at the same moment, the "least loaded connection" pick could divide by zero and panic. The user connection was then reset ("connection reset by peer"). The counts are now read once per pick. This was the rare reset seen in the end-to-end test with pool 2 and 30 to 50 parallel TCP connections.
+* Multiplexed TCP streams: the two directions (local socket to tunnel, tunnel to local socket) no longer wait on each other. A stream with a large transfer in both directions at the same time could block both ways when its 1 MiB window was full. The per-stream event queue is now unbounded, limited by the send window, and the connection reader never waits on one stream.
+* Relay: when `transport = ws` reaches an old protocol v2 Iran entry (no WebSocket), the relay now falls back to one plain TCP connection with protocol 2 as documented, instead of retrying the WebSocket handshake forever. The switch happens after three refused WebSocket handshakes in a row, so a short network cut does not drop the pool to one TCP connection.
+* Iran menu: the message after Edit settings now names option 7 (Show pairing code) for the pairing code.
+* Tests: new end-to-end test for `transport = tcp` with pool 3 (large transfer, 30 parallel connections, UDP session kept across a cut and reconnect). The bulk test now sends 8 MiB in both directions at the same time. The end-to-end test helper now keeps the daemon stderr in `daemon-stderr.txt`.
+
 ## v1.1.4
 
 * Menu: option 13 (Show config file) on the foreign server now writes the active transport and pool into an old config file and shows them. Config files from versions before v1.1.1 had no `transport` and `pool` keys; the relay still used the defaults (`ws`, pool 2), but the file did not show them. To change them, use option 10 (Edit settings).

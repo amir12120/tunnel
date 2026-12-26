@@ -289,7 +289,7 @@ fn menu_settings(cfg: &mut Config) {
         println!("Transport {}, pool {} connection(s).", cfg.transport, cfg.pool);
     }
     if cfg.role == "iran" {
-        println!("The foreign server needs the same settings. Copy the new pairing code with option 11.");
+        println!("The foreign server needs the same settings. Copy the new pairing code with option 7 (Show pairing code).");
         if let Ok(text) = cfg.make_pair() {
             let _ = crate::util::write_private(&Config::path().with_file_name("pair.txt"), &format!("{}\n", text));
         }

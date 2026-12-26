@@ -229,5 +229,5 @@ cargo test --locked               # تست‌های واحد + tests/e2e.rs (ب�
 bash tests/smoke.sh               # تست دود لینوکس با پنل شبیه‌سازی‌شده (در «Deploy Smoke Tests»)
 ```
 
-فایل‌های انتشار (`v1.1.4`): `tunnel-1.1.4-x86_64-unknown-linux-gnu.tar.gz`، `tunnel-1.1.4-aarch64-unknown-linux-gnu.tar.gz`، `tunnel-1.1.4-checksums.txt`.
+فایل‌های انتشار (`v1.1.5`): `tunnel-1.1.5-x86_64-unknown-linux-gnu.tar.gz`، `tunnel-1.1.5-aarch64-unknown-linux-gnu.tar.gz`، `tunnel-1.1.5-checksums.txt`.
 ورک‌فلوی `Release` آن‌ها را می‌سازد و ورک‌فلوی `Deploy Smoke Tests` در هر push به `main` تست‌های واحد، نصب روی لینوکس و تست دود IPv6 را اجرا می‌کند.

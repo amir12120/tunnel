@@ -91,8 +91,15 @@ fn spawn_daemon(root: &Path) -> Child {
     let mut cmd = Command::new(bin());
     cmd.arg("run");
     apply_env(&mut cmd, root);
+    cmd.env("RUST_BACKTRACE", "1");
+    let err_path = root.join("daemon-stderr.txt");
+    let err_file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&err_path)
+        .expect("open daemon stderr file");
     cmd.stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stderr(Stdio::from(err_file))
         .stdin(Stdio::null())
         .spawn()
         .expect("spawn tunnel run")
@@ -1121,9 +1128,11 @@ fn many_inbounds_bulk_tcp_and_udp_datagram_sizes() {
         }
     }
 
-    // 3 MiB over TCP through the multiplexed connection (> 1 MiB window, so
-    // the window credit and backpressure code must run several rounds).
-    let payload: Vec<u8> = (0..3 * 1024 * 1024).map(|i| (i % 251) as u8).collect();
+    // 8 MiB over TCP in both directions at the same time through the
+    // multiplexed connection (> 1 MiB window, and more frames than the event
+    // queue holds, so the window credit and backpressure code must run
+    // several rounds without blocking the other direction).
+    let payload: Vec<u8> = (0..8 * 1024 * 1024).map(|i| (i % 251) as u8).collect();
     let addr: SocketAddr = format!("[::1]:{}", bulk_public).parse().unwrap();
     let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(5)).unwrap();
     stream.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
@@ -1138,7 +1147,7 @@ fn many_inbounds_bulk_tcp_and_udp_datagram_sizes() {
     let mut received = vec![0u8; payload.len()];
     reader.read_exact(&mut received).unwrap();
     let _stream = writer.join().unwrap();
-    assert!(received == payload, "3 MiB TCP echo differs");
+    assert!(received == payload, "8 MiB TCP echo differs");
     drop(reader);
 
     // UDP datagrams: 1400 bytes, zero bytes, oversize (dropped), and normal again.
@@ -1171,11 +1180,22 @@ fn tcp_echo_raw(host: &str, port: u16, payload: &[u8]) -> Vec<u8> {
 
 #[test]
 fn ws_transport_with_pool_survives_reconnect() {
+    transport_pool_survives_reconnect("ws", 2);
+}
+
+#[test]
+fn tcp_transport_with_pool_survives_reconnect() {
+    transport_pool_survives_reconnect("tcp", 3);
+}
+
+/// Transport and pool end to end: big transfer, parallel connections spread
+/// over the pool, UDP session kept across a full cut and reconnect.
+fn transport_pool_survives_reconnect(transport: &str, pool: u32) {
     if TcpListener::bind((Ipv6Addr::LOCALHOST, 0)).is_err() {
         eprintln!("IPv6 loopback is not available; skipping e2e test");
         return;
     }
-    let root = temp_dir("ws-pool");
+    let root = temp_dir(&format!("{}-pool", transport));
     let iran = root.join("iran");
     let foreign = root.join("foreign");
     let entry_port = free_port_v6();
@@ -1209,14 +1229,15 @@ fn ws_transport_with_pool_survives_reconnect() {
             "--token", &token, "--api-port", &api_foreign_text, "--no-service",
         ],
     );
-    let out = run_ok(&foreign, &["setting", "--transport", "ws", "--pool", "2"]);
+    let pool_text = pool.to_string();
+    let out = run_ok(&foreign, &["setting", "--transport", transport, "--pool", &pool_text]);
     assert!(out.contains("Settings saved"), "{}", out);
     let cfg = std::fs::read_to_string(foreign.join("etc").join("config.toml")).unwrap();
-    assert!(cfg.contains("transport = \"ws\""), "{}", cfg);
-    assert!(cfg.contains("pool = 2"), "{}", cfg);
+    assert!(cfg.contains(&format!("transport = \"{}\"", transport)), "{}", cfg);
+    assert!(cfg.contains(&format!("pool = {}", pool)), "{}", cfg);
     let text = run_ok(&foreign, &["setting"]);
-    assert!(text.contains(": ws"), "{}", text);
-    assert!(text.contains("2 connection(s)"), "{}", text);
+    assert!(text.contains(&format!(": {}", transport)), "{}", text);
+    assert!(text.contains(&format!("{} connection(s)", pool)), "{}", text);
     // Transport and pool are foreign settings; the Iran server refuses them.
     let (code, _out, err) = run_cli(&iran, &["setting", "--transport", "ws"]);
     assert_ne!(code, 0);
@@ -1233,26 +1254,30 @@ fn ws_transport_with_pool_survives_reconnect() {
     let mut guard = Guard(Vec::new());
     guard.0.push(spawn_daemon(&iran));
     guard.0.push(spawn_daemon(&foreign));
-    wait_until("ws public port", Duration::from_secs(25), || tcp_open("::1", public_port));
-    wait_until("udp over ws", Duration::from_secs(15), || udp_echo("::1", public_port).is_ok());
-    wait_until("pool has two connections", Duration::from_secs(20), || {
+    wait_until("public port", Duration::from_secs(25), || tcp_open("::1", public_port));
+    wait_until("udp over the tunnel", Duration::from_secs(15), || udp_echo("::1", public_port).is_ok());
+    wait_until("pool connections", Duration::from_secs(20), || {
         let f: serde_json::Value =
             serde_json::from_str(&run_ok(&foreign, &["status", "--json"])).unwrap();
         let i: serde_json::Value =
             serde_json::from_str(&run_ok(&iran, &["status", "--json"])).unwrap();
         f["connected"] == true
-            && f["sessions"] == 2
-            && f["transport"] == "ws"
-            && f["pool"] == 2
+            && f["sessions"].as_u64() == Some(pool as u64)
+            && f["transport"] == transport
+            && f["pool"].as_u64() == Some(pool as u64)
             && i["connected"] == true
-            && i["sessions"] == 2
+            && i["sessions"].as_u64() == Some(pool as u64)
     });
 
-    // 256 KiB through the WebSocket framing (several binary frames each way).
+    // 256 KiB through the connection (several frames each way).
     let payload: Vec<u8> = (0..256 * 1024).map(|i| (i % 251) as u8).collect();
-    assert!(tcp_echo_raw("::1", public_port, &payload) == payload, "256 KiB over ws differs");
+    assert!(
+        tcp_echo_raw("::1", public_port, &payload) == payload,
+        "256 KiB over {} differs",
+        transport
+    );
 
-    // 30 parallel TCP connections spread over the two pool connections.
+    // 30 parallel TCP connections spread over the pool connections.
     let handles: Vec<_> = (0..30)
         .map(|_| {
             std::thread::spawn(move || tcp_echo_raw("::1", public_port, b"pool-ping").to_vec())
@@ -1295,7 +1320,8 @@ fn ws_transport_with_pool_survives_reconnect() {
     assert_eq!(
         after.as_deref(),
         Some(&b"after"[..]),
-        "UDP session did not survive the ws pool reconnect"
+        "UDP session did not survive the {} pool reconnect",
+        transport
     );
 
     wait_until("pool reconnected after the cut", Duration::from_secs(15), || {
@@ -1304,9 +1330,9 @@ fn ws_transport_with_pool_survives_reconnect() {
         let i: serde_json::Value =
             serde_json::from_str(&run_ok(&iran, &["status", "--json"])).unwrap();
         f["connected"] == true
-            && f["sessions"] == 2
+            && f["sessions"].as_u64() == Some(pool as u64)
             && i["connected"] == true
-            && i["sessions"] == 2
+            && i["sessions"].as_u64() == Some(pool as u64)
     });
     assert_eq!(tcp_echo_raw("::1", public_port, b"after-cut").to_vec(), b"after-cut".to_vec());
 }
