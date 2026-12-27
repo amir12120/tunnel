@@ -403,7 +403,7 @@ wait_closed ::1 18080 30 || fail "deleted tunnel port 18080 stayed open"
 check_tcp ::1 18094 || fail "tunnel stopped working after delete"
 
 log "check the menu: status, list, logs, tuning, config"
-printf '1\n5\n9\n12\nverify\n12\nshow\n12\non\n12\noff\n12\ninterval\n30\n12\nbbr\nn\n12\nbbr\ny\n12\nmtu\ny\n12\nnow\n12\nrollback\n13\n0\n' \
+printf '1\n5\n9\n12\n2\n4\n5\ny\n5\nn\n6\n30\n7\nn\n7\ny\n8\ny\n1\n3\n0\n13\n0\n' \
   | foreign >"$WORK/menu.out" 2>&1 || fail "menu options"
 for want in \
   'TUNNEL' \
@@ -439,7 +439,7 @@ restart_relay
 wait_tcp ::1 18096 60 || fail "menu tunnel port 18096 did not open"
 check_http "http://[::1]:18096/" 30 || fail "HTTP through the menu tunnel"
 
-printf '3\nmenu-add\nmenu-edit\n18190\n18098\nboth\n0\n' | foreign >"$WORK/menu-edit.out" 2>&1 || fail "menu edit"
+printf '3\nmenu-add\n1\nmenu-edit\n2\n18190\n3\n18098\n4\nboth\n0\n0\n' | foreign >"$WORK/menu-edit.out" 2>&1 || fail "menu edit"
 grep -q "Tunnel 'menu-edit' updated" "$WORK/menu-edit.out" || { cat "$WORK/menu-edit.out"; fail "menu edit message"; }
 restart_relay
 wait_tcp ::1 18098 60 || fail "menu edited port 18098 did not open"

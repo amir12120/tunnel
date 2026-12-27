@@ -86,16 +86,16 @@ The menu on the Iran server has only the options that work there. Tunnel managem
 | --- | --- | --- |
 | 1 | 1 | Status |
 | - | 2 | New tunnel (one port, or a comma-separated list; each port becomes a `vpn-<port>` tunnel with the same port on both servers) |
-| - | 3 | Edit tunnel |
+| - | 3 | Edit tunnel (opens a submenu for the selected tunnel: name, panel port, public port, protocol; 0 = back to main menu) |
 | - | 4 | Delete tunnel |
 | - | 5 | List tunnels |
 | 2 | 6 | Start |
 | 3 | 7 | Stop |
 | 4 | 8 | Restart |
 | 5 | 9 | Logs |
-| 6 | 10 | Edit settings |
+| 6 | 10 | Edit settings (opens a submenu: tunnel port, peer IPv6, token, and on the foreign server transport and pool; 0 = back to main menu) |
 | 7 | 11 | Show pairing code (Iran) / Connect with pairing code (foreign) |
-| 8 | 12 | Network tuning (BBR, sysctl, MTU; action: now / verify / rollback / show / on / off / interval / bbr / mtu) |
+| 8 | 12 | Network tuning (BBR, sysctl, MTU; opens a submenu: apply now, verify, rollback, show last report, hourly tuning, interval, BBR, MTU probing; 0 = back to main menu) |
 | 9 | 13 | Show config file |
 | 10 | 14 | Update from GitHub |
 | 11 | 15 | Uninstall Tunnel |
@@ -230,5 +230,5 @@ cargo test --locked               # unit tests + tests/e2e.rs (real binary, IPv6
 bash tests/smoke.sh               # Linux smoke test with a fake panel (used by "Deploy Smoke Tests")
 ```
 
-Release assets (`v1.1.6`): `tunnel-1.1.6-x86_64-unknown-linux-gnu.tar.gz`, `tunnel-1.1.6-aarch64-unknown-linux-gnu.tar.gz`, `tunnel-1.1.6-checksums.txt`.
+Release assets (`v1.1.7`): `tunnel-1.1.7-x86_64-unknown-linux-gnu.tar.gz`, `tunnel-1.1.7-aarch64-unknown-linux-gnu.tar.gz`, `tunnel-1.1.7-checksums.txt`.
 The `Release` workflow builds them; `Deploy Smoke Tests` runs unit tests, the installer check on Linux and the IPv6 smoke test on every push to `main`.

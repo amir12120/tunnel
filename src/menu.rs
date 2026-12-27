@@ -150,6 +150,34 @@ fn menu_new(cfg: &mut Config) {
     }
 }
 
+/// One choice from a submenu. A submenu lists its own options and
+/// "0) Back to main menu".
+enum SubChoice {
+    Action(usize),
+    Back,
+    Unknown,
+}
+
+fn submenu(title: &str, labels: &[String]) -> SubChoice {
+    println!();
+    println!("{}", title);
+    for (index, label) in labels.iter().enumerate() {
+        println!("  {}) {}", index + 1, label);
+    }
+    println!("  0) Back to main menu");
+    let choice = match prompt("Select", "0") {
+        Ok(value) => value,
+        Err(_) => return SubChoice::Back,
+    };
+    if matches!(choice.as_str(), "0" | "q" | "exit") {
+        return SubChoice::Back;
+    }
+    match choice.parse::<usize>() {
+        Ok(number) if (1..=labels.len()).contains(&number) => SubChoice::Action(number - 1),
+        _ => SubChoice::Unknown,
+    }
+}
+
 fn menu_edit(cfg: &mut Config) {
     println!();
     if cfg.tunnels.is_empty() {
@@ -165,39 +193,84 @@ fn menu_edit(cfg: &mut Config) {
             return;
         }
     };
-    let old = match cfg.find_tunnel(&name) {
-        Some(tunnel) => tunnel.clone(),
+    let mut current = match cfg.find_tunnel(&name) {
+        Some(tunnel) => tunnel.name.clone(),
         None => {
             println!("  tunnel '{}' does not exist", name);
             return;
         }
     };
-    println!(
-        "Current: public {}/{} -> panel 127.0.0.1:{}",
-        old.remote_port, old.proto, old.local_port
-    );
-    let new_name = prompt("Name", &old.name).unwrap_or_else(|_| old.name.clone());
-    let local = prompt_int("Panel port on the foreign server", old.local_port).unwrap_or(old.local_port);
-    let remote = prompt_int("Public port on the Iran server", old.remote_port).unwrap_or(old.remote_port);
-    let proto = prompt_choice("Protocol", &PROTOS, &old.proto).unwrap_or_else(|_| old.proto.clone());
-    let tunnel = match cfg.edit_tunnel(&name, Some(&new_name), Some(local), Some(remote), Some(&proto)) {
-        Ok(tunnel) => tunnel,
-        Err(e) => {
-            println!("  {}", e);
-            return;
+    loop {
+        let old = match cfg.find_tunnel(&current) {
+            Some(tunnel) => tunnel.clone(),
+            None => return,
+        };
+        let labels = vec![
+            format!("Name (current: {})", old.name),
+            format!("Panel port on the foreign server (current: {})", old.local_port),
+            format!("Public port on the Iran server (current: {})", old.remote_port),
+            format!("Protocol (current: {})", old.proto),
+        ];
+        let index = match submenu(&format!("Edit tunnel '{}'", old.name), &labels) {
+            SubChoice::Back => return,
+            SubChoice::Unknown => {
+                println!("  Unknown option.");
+                pause_hint();
+                clear_screen();
+                continue;
+            }
+            SubChoice::Action(index) => index,
+        };
+        let edited = match index {
+            0 => match prompt("Name", &old.name) {
+                Ok(value) => cfg.edit_tunnel(&old.name, Some(&value), None, None, None),
+                Err(e) => {
+                    println!("  {}", e);
+                    return;
+                }
+            },
+            1 => match prompt_int("Panel port on the foreign server", old.local_port) {
+                Ok(value) => cfg.edit_tunnel(&old.name, None, Some(value), None, None),
+                Err(e) => {
+                    println!("  {}", e);
+                    return;
+                }
+            },
+            2 => match prompt_int("Public port on the Iran server", old.remote_port) {
+                Ok(value) => cfg.edit_tunnel(&old.name, None, None, Some(value), None),
+                Err(e) => {
+                    println!("  {}", e);
+                    return;
+                }
+            },
+            _ => match prompt_choice("Protocol", &PROTOS, &old.proto) {
+                Ok(value) => cfg.edit_tunnel(&old.name, None, None, None, Some(&value)),
+                Err(e) => {
+                    println!("  {}", e);
+                    return;
+                }
+            },
+        };
+        match edited {
+            Ok(tunnel) => {
+                current = tunnel.name.clone();
+                if let Err(e) = commands::reload(cfg, true) {
+                    println!("  {}", e);
+                } else {
+                    println!(
+                        "Tunnel '{}' updated: public {}/{} -> panel 127.0.0.1:{}.",
+                        tunnel.name, tunnel.remote_port, tunnel.proto, tunnel.local_port
+                    );
+                    if cfg.role == "iran" {
+                        println!("Note: on the Iran server the tunnel list is a record for status.");
+                        println!("Run the same command on the foreign server so the relay opens the port.");
+                    }
+                }
+            }
+            Err(e) => println!("  {}", e),
         }
-    };
-    if let Err(e) = commands::reload(cfg, true) {
-        println!("  {}", e);
-        return;
-    }
-    println!(
-        "Tunnel '{}' updated: public {}/{} -> panel 127.0.0.1:{}.",
-        tunnel.name, tunnel.remote_port, tunnel.proto, tunnel.local_port
-    );
-    if cfg.role == "iran" {
-        println!("Note: on the Iran server the tunnel list is a record for status.");
-        println!("Run the same command on the foreign server so the relay opens the port.");
+        pause_hint();
+        clear_screen();
     }
 }
 
@@ -238,159 +311,310 @@ fn menu_delete(cfg: &mut Config) {
     println!("Tunnel '{}' deleted.", name);
 }
 
-fn menu_settings(cfg: &mut Config) {
-    println!();
-    println!(
-        "Current settings: tunnel port {}, {} {}",
-        cfg.tunnel_port,
-        if cfg.role == "iran" { "public IPv6" } else { "Iran IPv6" },
-        if cfg.role == "iran" { &cfg.public_addr } else { &cfg.foreign_addr }
-    );
-    let port = prompt_int("Tunnel port", cfg.tunnel_port).unwrap_or(cfg.tunnel_port);
-    if cfg.role == "iran" {
-        let addr = prompt("Public IPv6 address", &cfg.public_addr).unwrap_or_else(|_| cfg.public_addr.clone());
-        if let Err(e) = cfg.set_public_addr(&addr) {
-            println!("  {}", e);
-            return;
-        }
-    } else {
-        let addr = prompt("Iran server IPv6 address", &cfg.foreign_addr).unwrap_or_else(|_| cfg.foreign_addr.clone());
-        if let Err(e) = cfg.set_foreign_addr(&addr) {
-            println!("  {}", e);
-            return;
-        }
-    }
-    let token = prompt("New token (empty = keep current)", "").unwrap_or_default();
-    cfg.tunnel_port = port;
-    if !token.is_empty() {
-        cfg.token = token;
-    }
-    if cfg.role == "foreign" {
-        println!(
-            "Current transport: {} (the Iran server accepts tcp and ws on the same port).",
-            cfg.transport
-        );
-        cfg.transport = prompt_choice("Transport", &config::TRANSPORTS, &cfg.transport)
-            .unwrap_or_else(|_| cfg.transport.clone());
-        let max_pool = config::MAX_POOL as u16;
-        let pool = prompt_int(
-            &format!("Connection pool (1-{})", max_pool),
-            cfg.pool.clamp(1, config::MAX_POOL) as u16,
-        )
-        .unwrap_or(cfg.pool.min(config::MAX_POOL) as u16);
-        cfg.pool = (pool as u32).clamp(1, config::MAX_POOL);
-    }
+fn save_settings(cfg: &mut Config, peer_note: bool) {
     if let Err(e) = commands::reload(cfg, true) {
         println!("  {}", e);
         return;
     }
-    println!("Settings saved. tunnel port {}, token {} characters.", cfg.tunnel_port, cfg.token.len());
+    println!(
+        "Settings saved. tunnel port {}, token {} characters.",
+        cfg.tunnel_port,
+        cfg.token.len()
+    );
     if cfg.role == "foreign" {
         println!("Transport {}, pool {} connection(s).", cfg.transport, cfg.pool);
+    }
+    if !peer_note {
+        return;
     }
     if cfg.role == "iran" {
         println!("The foreign server needs the same settings. Copy the new pairing code with option 7 (Show pairing code).");
         if let Ok(text) = cfg.make_pair() {
-            let _ = crate::util::write_private(&Config::path().with_file_name("pair.txt"), &format!("{}\n", text));
+            let _ = crate::util::write_private(
+                &Config::path().with_file_name("pair.txt"),
+                &format!("{}\n", text),
+            );
         }
     } else {
         println!("Make sure the Iran server uses the same tunnel port and token.");
     }
 }
 
-fn menu_tune(cfg: &mut Config) {
-    println!();
-    println!(
-        "Tuning is {}, every {} minutes, bbr={}, mtu_auto={}, probe={}",
-        if cfg.tuning.enabled { "on" } else { "off" },
-        cfg.tuning.interval_min,
-        if cfg.tuning.bbr { "on" } else { "off" },
-        if cfg.tuning.mtu_auto { "on" } else { "off" },
-        {
-            let target = tune::target(cfg);
-            if target.is_empty() { "-".to_string() } else { target }
-        }
-    );
-    let choice = match prompt_choice(
-        "Action",
-        &["now", "verify", "rollback", "show", "on", "off", "interval", "bbr", "mtu"],
-        "now",
-    ) {
-        Ok(value) => value,
-        Err(e) => {
-            println!("  {}", e);
-            return;
-        }
-    };
-    match choice.as_str() {
-        "now" => {
-            if !crate::util::is_root() {
-                println!("  Run tuning with sudo: sudo tunnel tune --apply");
-                return;
-            }
-            let report = tune::apply(cfg);
-            println!("{}", tune::summary(&report));
-        }
-        "verify" => {
-            println!("{}", tune::verify_text());
-        }
-        "rollback" => {
-            if !crate::util::is_root() {
-                println!("  Run rollback with sudo: sudo tunnel tune --rollback");
-                return;
-            }
-            match tune::rollback() {
-                Ok(text) => println!("{}", text),
-                Err(e) => println!("  {}", e),
-            }
-        }
-        "show" => match tune::last_report() {
-            Some(report) => println!("{}", tune::summary(&report)),
-            None => println!("No tuning report yet. Run it with: now"),
-        },
-        "on" | "off" => {
-            cfg.tuning.enabled = choice == "on";
-            match cfg.save() {
-                Ok(()) => {
-                    if service::available() && service::unit_path().exists() {
-                        let _ = service::refresh_timer(cfg);
-                    }
-                    println!("Hourly tuning is {}.", choice);
+/// Change one setting from the Edit settings submenu. Returns false when input is closed.
+fn edit_setting(cfg: &mut Config, index: usize) -> bool {
+    match index {
+        0 => {
+            let port = match prompt_int("Tunnel port", cfg.tunnel_port) {
+                Ok(value) => value,
+                Err(e) => {
+                    println!("  {}", e);
+                    return false;
                 }
-                Err(e) => println!("  {}", e),
-            }
+            };
+            cfg.tunnel_port = port;
+            save_settings(cfg, true);
+            true
         }
-        "interval" => {
-            let value = prompt_int("Minutes between tuning runs", cfg.tuning.interval_min.min(65535) as u16)
-                .unwrap_or(cfg.tuning.interval_min.min(65535) as u16);
-            cfg.tuning.interval_min = (value as u32).max(5);
-            match cfg.save() {
-                Ok(()) => {
-                    if service::available() && service::unit_path().exists() {
-                        let _ = service::refresh_timer(cfg);
-                    }
-                    println!("Tuning runs every {} minutes.", cfg.tuning.interval_min);
+        1 => {
+            let (label, current) = if cfg.role == "iran" {
+                ("Public IPv6 address", cfg.public_addr.clone())
+            } else {
+                ("Iran server IPv6 address", cfg.foreign_addr.clone())
+            };
+            let addr = match prompt(label, &current) {
+                Ok(value) => value,
+                Err(e) => {
+                    println!("  {}", e);
+                    return false;
                 }
-                Err(e) => println!("  {}", e),
+            };
+            let result = if cfg.role == "iran" {
+                cfg.set_public_addr(&addr)
+            } else {
+                cfg.set_foreign_addr(&addr)
+            };
+            if let Err(e) = result {
+                println!("  {}", e);
+            } else {
+                save_settings(cfg, true);
             }
+            true
         }
-        "bbr" => {
-            let value = prompt_bool("Enable BBR congestion control", cfg.tuning.bbr).unwrap_or(cfg.tuning.bbr);
-            cfg.tuning.bbr = value;
-            match cfg.save() {
-                Ok(()) => println!("BBR is {}.", if value { "on" } else { "off" }),
-                Err(e) => println!("  {}", e),
+        2 => {
+            let token = match prompt("New token (empty = keep current)", "") {
+                Ok(value) => value,
+                Err(e) => {
+                    println!("  {}", e);
+                    return false;
+                }
+            };
+            if token.is_empty() {
+                println!("  Token unchanged.");
+                return true;
             }
+            cfg.token = token;
+            save_settings(cfg, true);
+            true
+        }
+        3 => {
+            cfg.transport = match prompt_choice("Transport", &config::TRANSPORTS, &cfg.transport) {
+                Ok(value) => value,
+                Err(e) => {
+                    println!("  {}", e);
+                    return false;
+                }
+            };
+            save_settings(cfg, false);
+            true
         }
         _ => {
-            let value = prompt_bool("Probe the path MTU and set the interface MTU", cfg.tuning.mtu_auto)
-                .unwrap_or(cfg.tuning.mtu_auto);
-            cfg.tuning.mtu_auto = value;
-            match cfg.save() {
-                Ok(()) => println!("MTU probing is {}.", if value { "on" } else { "off" }),
-                Err(e) => println!("  {}", e),
+            let max_pool = config::MAX_POOL as u16;
+            let pool = match prompt_int(
+                &format!("Connection pool (1-{})", max_pool),
+                cfg.pool.clamp(1, config::MAX_POOL) as u16,
+            ) {
+                Ok(value) => value,
+                Err(e) => {
+                    println!("  {}", e);
+                    return false;
+                }
+            };
+            cfg.pool = (pool as u32).clamp(1, config::MAX_POOL);
+            save_settings(cfg, false);
+            true
+        }
+    }
+}
+
+fn menu_settings(cfg: &mut Config) {
+    loop {
+        let mut labels = vec![
+            format!("Tunnel port (current: {})", cfg.tunnel_port),
+            if cfg.role == "iran" {
+                format!(
+                    "Public IPv6 address (current: {})",
+                    if cfg.public_addr.is_empty() { "-" } else { &cfg.public_addr }
+                )
+            } else {
+                format!(
+                    "Iran server IPv6 address (current: {})",
+                    if cfg.foreign_addr.is_empty() { "-" } else { &cfg.foreign_addr }
+                )
+            },
+            format!("Token (current: {} characters)", cfg.token.len()),
+        ];
+        if cfg.role == "foreign" {
+            labels.push(format!("Transport (current: {})", cfg.transport));
+            labels.push(format!("Connection pool (current: {})", cfg.pool));
+        }
+        match submenu("Edit settings", &labels) {
+            SubChoice::Back => return,
+            SubChoice::Unknown => println!("  Unknown option."),
+            SubChoice::Action(index) => {
+                if !edit_setting(cfg, index) {
+                    return;
+                }
             }
         }
+        pause_hint();
+        clear_screen();
+    }
+}
+
+fn save_tuning(cfg: &Config) -> bool {
+    match cfg.save() {
+        Ok(()) => {
+            if service::available() && service::unit_path().exists() {
+                let _ = service::refresh_timer(cfg);
+            }
+            true
+        }
+        Err(e) => {
+            println!("  {}", e);
+            false
+        }
+    }
+}
+
+/// Run one action from the Network tuning submenu. Returns false when input is closed.
+fn tune_action(cfg: &mut Config, index: usize) -> bool {
+    match index {
+        0 => {
+            if !crate::util::is_root() {
+                println!("  Run tuning with sudo: sudo tunnel tune --apply");
+            } else {
+                let report = tune::apply(cfg);
+                println!("{}", tune::summary(&report));
+            }
+            true
+        }
+        1 => {
+            println!("{}", tune::verify_text());
+            true
+        }
+        2 => {
+            if !crate::util::is_root() {
+                println!("  Run rollback with sudo: sudo tunnel tune --rollback");
+            } else {
+                match tune::rollback() {
+                    Ok(text) => println!("{}", text),
+                    Err(e) => println!("  {}", e),
+                }
+            }
+            true
+        }
+        3 => {
+            match tune::last_report() {
+                Some(report) => println!("{}", tune::summary(&report)),
+                None => println!("No tuning report yet. Run it with: 1 (Apply tuning now)"),
+            }
+            true
+        }
+        4 => {
+            let value = match prompt_bool("Enable hourly tuning", cfg.tuning.enabled) {
+                Ok(value) => value,
+                Err(e) => {
+                    println!("  {}", e);
+                    return false;
+                }
+            };
+            cfg.tuning.enabled = value;
+            if save_tuning(cfg) {
+                println!("Hourly tuning is {}.", if value { "on" } else { "off" });
+            }
+            true
+        }
+        5 => {
+            let value = match prompt_int(
+                "Minutes between tuning runs",
+                cfg.tuning.interval_min.min(65535) as u16,
+            ) {
+                Ok(value) => value,
+                Err(e) => {
+                    println!("  {}", e);
+                    return false;
+                }
+            };
+            cfg.tuning.interval_min = (value as u32).max(5);
+            if save_tuning(cfg) {
+                println!("Tuning runs every {} minutes.", cfg.tuning.interval_min);
+            }
+            true
+        }
+        6 => {
+            let value = match prompt_bool("Enable BBR congestion control", cfg.tuning.bbr) {
+                Ok(value) => value,
+                Err(e) => {
+                    println!("  {}", e);
+                    return false;
+                }
+            };
+            cfg.tuning.bbr = value;
+            if save_tuning(cfg) {
+                println!("BBR is {}.", if value { "on" } else { "off" });
+            }
+            true
+        }
+        _ => {
+            let value = match prompt_bool("Probe the path MTU and set the interface MTU", cfg.tuning.mtu_auto) {
+                Ok(value) => value,
+                Err(e) => {
+                    println!("  {}", e);
+                    return false;
+                }
+            };
+            cfg.tuning.mtu_auto = value;
+            if save_tuning(cfg) {
+                println!("MTU probing is {}.", if value { "on" } else { "off" });
+            }
+            true
+        }
+    }
+}
+
+fn menu_tune(cfg: &mut Config) {
+    loop {
+        let target = tune::target(cfg);
+        let probe = if target.is_empty() { "-".to_string() } else { target };
+        println!();
+        println!(
+            "Tuning is {}, every {} minutes, bbr={}, mtu_auto={}, probe={}",
+            if cfg.tuning.enabled { "on" } else { "off" },
+            cfg.tuning.interval_min,
+            if cfg.tuning.bbr { "on" } else { "off" },
+            if cfg.tuning.mtu_auto { "on" } else { "off" },
+            probe
+        );
+        let labels = vec![
+            "Apply tuning now".to_string(),
+            "Verify current state".to_string(),
+            "Rollback to the saved state".to_string(),
+            "Show last report".to_string(),
+            format!(
+                "Hourly tuning (current: {})",
+                if cfg.tuning.enabled { "on" } else { "off" }
+            ),
+            format!("Interval (current: {} minutes)", cfg.tuning.interval_min),
+            format!(
+                "BBR congestion control (current: {})",
+                if cfg.tuning.bbr { "on" } else { "off" }
+            ),
+            format!(
+                "MTU probing (current: {})",
+                if cfg.tuning.mtu_auto { "on" } else { "off" }
+            ),
+        ];
+        match submenu("Network tuning", &labels) {
+            SubChoice::Back => return,
+            SubChoice::Unknown => println!("  Unknown option."),
+            SubChoice::Action(index) => {
+                if !tune_action(cfg, index) {
+                    return;
+                }
+            }
+        }
+        pause_hint();
+        clear_screen();
     }
 }
 

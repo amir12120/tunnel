@@ -1,5 +1,12 @@
 # Changelog
 
+## v1.1.7
+
+* Menu: Edit settings now opens a submenu that lists the settings with their current values: tunnel port, peer IPv6 address, token, and on the foreign server transport and connection pool. You change one setting at a time. The menu stays in this submenu until you pick "0) Back to main menu". Works on the Iran and the foreign menu.
+* Menu: Network tuning now opens a submenu instead of asking for an action word: apply now, verify, rollback, show last report, hourly tuning, interval, BBR, MTU probing. The current state is shown next to each option. The menu stays in this submenu until you pick "0) Back to main menu". Works on the Iran and the foreign menu.
+* Menu: Edit tunnel (foreign server) now opens a submenu for the selected tunnel: name, panel port, public port, protocol. It shows the current value of each field and changes one field at a time. "0) Back to main menu" returns to the main menu.
+* Tests and docs: end-to-end tests, smoke test, deploy workflow and README (English and Persian) use the new submenus.
+
 ## v1.1.6
 
 * Write buffer for the tunnel connection: frames that are already waiting for the writer (up to 128 frames) are now coalesced into one write call of up to 128 KB instead of one system call per frame. On WebSocket this also means fewer and larger binary frames. The buffer is reused, so steady traffic allocates less. This lowers CPU per byte on small servers; throughput and memory stay flat in a 480 MiB local long-run test.

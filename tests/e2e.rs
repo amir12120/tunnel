@@ -616,16 +616,27 @@ fn menu_lists_options_and_manages_tunnels() {
     assert!(cfg.contains("name = \"vless\""), "{}", cfg);
     assert!(cfg.contains("proto = \"both\""), "{}", cfg);
 
-    // Edit tunnel from the menu: option 3, vless, vless, 443, 2053, tcp.
-    let out = pipe_menu(&foreign, "3\nvless\nvless\n443\n2053\ntcp\n0\n");
+    // Edit tunnel from the menu: option 3, vless, then the edit submenu.
+    // 4 protocol tcp, 3 public port 2053, then 0 back and 0 exit.
+    let out = pipe_menu(&foreign, "3\nvless\n4\ntcp\n3\n2053\n0\n0\n");
+    assert!(out.contains("Edit tunnel 'vless'"), "{}", out);
+    assert!(out.contains("Name (current: vless)"), "{}", out);
+    assert!(out.contains("Back to main menu"), "{}", out);
     assert!(out.contains("Tunnel 'vless' updated"), "{}", out);
     let cfg = std::fs::read_to_string(foreign.join("etc").join("config.toml")).unwrap();
     assert!(cfg.contains("remote_port = 2053"), "{}", cfg);
     assert!(cfg.contains("proto = \"tcp\""), "{}", cfg);
 
-    // Settings from the menu: option 10, port 7443, new address, new token,
-    // transport ws, pool 3, then exit.
-    let out = pipe_menu(&foreign, "10\n7443\n2001:db8::55\nnewtoken123\nws\n3\n0\n");
+    // Settings from the menu: option 10 opens the settings submenu. Change one
+    // setting at a time: 1 port 7443, 2 address, 3 token, 4 transport ws,
+    // 5 pool 3, then 0 back and 0 exit.
+    let out = pipe_menu(
+        &foreign,
+        "10\n1\n7443\n2\n2001:db8::55\n3\nnewtoken123\n4\nws\n5\n3\n0\n0\n",
+    );
+    assert!(out.contains("Tunnel port (current: 7000)"), "{}", out);
+    assert!(out.contains("Connection pool (current: 2)"), "{}", out);
+    assert!(out.contains("Back to main menu"), "{}", out);
     assert!(out.contains("Settings saved"), "{}", out);
     assert!(out.contains("Transport ws, pool 3 connection(s)."), "{}", out);
     let cfg = std::fs::read_to_string(foreign.join("etc").join("config.toml")).unwrap();
@@ -687,11 +698,24 @@ fn menu_lists_options_and_manages_tunnels() {
     assert!(cfg.contains("foreign_addr = \"2001:db8::1\""), "{}", cfg);
     assert!(cfg.contains("tunnel_port = 7000"), "{}", cfg);
 
-    // Option 12: every network tuning action.
+    // Option 6 on the Iran server opens the settings submenu.
+    let out = pipe_menu(&iran, "6\n1\n7100\n0\n0\n");
+    assert!(out.contains("Tunnel port (current: 7000)"), "{}", out);
+    assert!(out.contains("Public IPv6 address (current: 2001:db8::1)"), "{}", out);
+    assert!(out.contains("Back to main menu"), "{}", out);
+    assert!(out.contains("Settings saved. tunnel port 7100"), "{}", out);
+    let cfg = std::fs::read_to_string(iran.join("etc").join("config.toml")).unwrap();
+    assert!(cfg.contains("tunnel_port = 7100"), "{}", cfg);
+
+    // Option 12 opens the Network tuning submenu: 2 verify, 4 show, 5 hourly
+    // on then off, 6 interval 30, 7 BBR off then on, 8 MTU off then on,
+    // 0 back and 0 exit.
     let out = pipe_menu(
         &foreign,
-        "12\nverify\n12\nshow\n12\non\n12\noff\n12\ninterval\n30\n12\nbbr\nn\n12\nbbr\ny\n12\nmtu\nn\n12\nmtu\ny\n0\n",
+        "12\n2\n4\n5\ny\n5\nn\n6\n30\n7\nn\n7\ny\n8\nn\n8\ny\n0\n0\n",
     );
+    assert!(out.contains("Hourly tuning (current:"), "{}", out);
+    assert!(out.contains("Back to main menu"), "{}", out);
     assert!(out.contains("kernel:"), "{}", out);
     assert!(out.contains("result:"), "{}", out);
     assert!(out.contains("No tuning report yet"), "{}", out);
@@ -721,7 +745,7 @@ fn menu_lists_options_and_manages_tunnels() {
 
     // Tune now/rollback, update and uninstall need root: they answer without closing the menu.
     if !is_root() {
-        let out = pipe_menu(&foreign, "12\nnow\n12\nrollback\n14\n15\n0\n");
+        let out = pipe_menu(&foreign, "12\n1\n3\n0\n14\n15\n0\n");
         assert!(out.contains("Run tuning with sudo: sudo tunnel tune --apply"), "{}", out);
         assert!(out.contains("Run rollback with sudo: sudo tunnel tune --rollback"), "{}", out);
         assert!(out.contains("Run update with sudo: sudo tunnel update"), "{}", out);
