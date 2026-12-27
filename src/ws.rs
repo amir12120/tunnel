@@ -196,8 +196,9 @@ pub async fn server_handshake<S: AsyncWrite + Unpin>(
 }
 
 // ---------------------------------------------------------------- framing
-fn encode_frame(opcode: u8, payload: &[u8], mask: Option<[u8; 4]>) -> Vec<u8> {
-    let mut out = Vec::with_capacity(payload.len() + 14);
+fn encode_into(out: &mut Vec<u8>, opcode: u8, payload: &[u8], mask: Option<[u8; 4]>) {
+    out.clear();
+    out.reserve(payload.len() + 14);
     out.push(0x80 | (opcode & 0x0F));
     let mask_bit = if mask.is_some() { 0x80 } else { 0 };
     let len = payload.len();
@@ -217,7 +218,35 @@ fn encode_frame(opcode: u8, payload: &[u8], mask: Option<[u8; 4]>) -> Vec<u8> {
         }
         None => out.extend_from_slice(payload),
     }
+}
+
+fn encode_frame(opcode: u8, payload: &[u8], mask: Option<[u8; 4]>) -> Vec<u8> {
+    let mut out = Vec::new();
+    encode_into(&mut out, opcode, payload, mask);
     out
+}
+
+/// Write the pending bytes of `out` from `pos` without making a copy.
+fn poll_write_pending<S: AsyncWrite + Unpin>(
+    inner: &mut S,
+    out: &[u8],
+    pos: &mut usize,
+    cx: &mut Context<'_>,
+) -> Poll<io::Result<()>> {
+    while *pos < out.len() {
+        match Pin::new(&mut *inner).poll_write(cx, &out[*pos..]) {
+            Poll::Pending => return Poll::Pending,
+            Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+            Poll::Ready(Ok(0)) => {
+                return Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    "websocket write zero",
+                )))
+            }
+            Poll::Ready(Ok(n)) => *pos += n,
+        }
+    }
+    Poll::Ready(Ok(()))
 }
 
 struct InFrame {
@@ -275,21 +304,8 @@ impl<S> WsStream<S> {
 impl<S: AsyncRead + AsyncWrite + Unpin> WsStream<S> {
     /// Write pending pong bytes into the inner stream (non-blocking).
     fn poll_flush_pong(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        while self.pong_pos < self.pong.len() {
-            let data = self.pong[self.pong_pos..].to_vec();
-            match Pin::new(&mut self.inner).poll_write(cx, &data) {
-                Poll::Pending => return Poll::Pending,
-                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                Poll::Ready(Ok(0)) => {
-                    return Poll::Ready(Err(io::Error::new(
-                        io::ErrorKind::WriteZero,
-                        "websocket write zero",
-                    )))
-                }
-                Poll::Ready(Ok(n)) => self.pong_pos += n,
-            }
-        }
-        Poll::Ready(Ok(()))
+        let WsStream { inner, pong, pong_pos, .. } = self;
+        poll_write_pending(inner, pong, pong_pos, cx)
     }
 }
 
@@ -488,19 +504,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for WsStream<S> {
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
         let this = self.get_mut();
-        while this.out_pos < this.out.len() {
-            let data = this.out[this.out_pos..].to_vec();
-            match Pin::new(&mut this.inner).poll_write(cx, &data) {
-                Poll::Pending => return Poll::Pending,
-                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                Poll::Ready(Ok(0)) => {
-                    return Poll::Ready(Err(io::Error::new(
-                        io::ErrorKind::WriteZero,
-                        "websocket write zero",
-                    )))
-                }
-                Poll::Ready(Ok(n)) => this.out_pos += n,
-            }
+        match poll_write_pending(&mut this.inner, &this.out, &mut this.out_pos, cx) {
+            Poll::Pending => return Poll::Pending,
+            Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+            Poll::Ready(Ok(())) => {}
         }
         if this.pong_pos < this.pong.len() {
             let _ = this.poll_flush_pong(cx);
@@ -508,40 +515,23 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for WsStream<S> {
         if buf.is_empty() {
             return Poll::Ready(Ok(0));
         }
-        this.out = encode_frame(OP_BINARY, buf, this.mask_out());
+        let mask = this.mask_out();
+        encode_into(&mut this.out, OP_BINARY, buf, mask);
         this.out_pos = 0;
-        while this.out_pos < this.out.len() {
-            let data = this.out[this.out_pos..].to_vec();
-            match Pin::new(&mut this.inner).poll_write(cx, &data) {
-                Poll::Pending => break,
-                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                Poll::Ready(Ok(0)) => {
-                    return Poll::Ready(Err(io::Error::new(
-                        io::ErrorKind::WriteZero,
-                        "websocket write zero",
-                    )))
-                }
-                Poll::Ready(Ok(n)) => this.out_pos += n,
-            }
+        match poll_write_pending(&mut this.inner, &this.out, &mut this.out_pos, cx) {
+            Poll::Pending => {}
+            Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+            Poll::Ready(Ok(())) => {}
         }
         Poll::Ready(Ok(buf.len()))
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
-        while this.out_pos < this.out.len() {
-            let data = this.out[this.out_pos..].to_vec();
-            match Pin::new(&mut this.inner).poll_write(cx, &data) {
-                Poll::Pending => return Poll::Pending,
-                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                Poll::Ready(Ok(0)) => {
-                    return Poll::Ready(Err(io::Error::new(
-                        io::ErrorKind::WriteZero,
-                        "websocket write zero",
-                    )))
-                }
-                Poll::Ready(Ok(n)) => this.out_pos += n,
-            }
+        match poll_write_pending(&mut this.inner, &this.out, &mut this.out_pos, cx) {
+            Poll::Pending => return Poll::Pending,
+            Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+            Poll::Ready(Ok(())) => {}
         }
         if this.pong_pos < this.pong.len() {
             match this.poll_flush_pong(cx) {
@@ -556,17 +546,14 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for WsStream<S> {
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
         if this.out_pos >= this.out.len() {
-            this.out = encode_frame(OP_CLOSE, &[], this.mask_out());
+            let mask = this.mask_out();
+            encode_into(&mut this.out, OP_CLOSE, &[], mask);
             this.out_pos = 0;
         }
-        while this.out_pos < this.out.len() {
-            let data = this.out[this.out_pos..].to_vec();
-            match Pin::new(&mut this.inner).poll_write(cx, &data) {
-                Poll::Pending => return Poll::Pending,
-                Poll::Ready(Err(_)) => break,
-                Poll::Ready(Ok(0)) => break,
-                Poll::Ready(Ok(n)) => this.out_pos += n,
-            }
+        match poll_write_pending(&mut this.inner, &this.out, &mut this.out_pos, cx) {
+            Poll::Pending => return Poll::Pending,
+            Poll::Ready(Err(_)) => {}
+            Poll::Ready(Ok(())) => {}
         }
         Pin::new(&mut this.inner).poll_shutdown(cx)
     }

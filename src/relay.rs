@@ -31,6 +31,9 @@ type BoxError = Box<dyn std::error::Error + Send + Sync>;
 const DISCONNECT_GRACE: Duration = Duration::from_secs(6);
 const UDP_IDLE: Duration = Duration::from_secs(120);
 const RECONNECT_DELAY: Duration = Duration::from_millis(1000);
+/// After refused WebSocket handshakes the relay uses plain TCP with the same
+/// pool for this long, then tries WebSocket again.
+const WS_FALLBACK: Duration = Duration::from_secs(300);
 
 struct RelayUdp {
     events_tx: mpsc::UnboundedSender<StreamEvent>,
@@ -187,6 +190,7 @@ async fn worker(
     transport: &'static str,
 ) {
     let mut ws_refusals: u32 = 0;
+    let mut tcp_until: Option<tokio::time::Instant> = None;
     loop {
         let legacy = shared.legacy.load(Ordering::SeqCst);
         if legacy && index > 0 {
@@ -196,9 +200,17 @@ async fn worker(
         }
         let proto_req = if legacy { 2 } else { PROTOCOL_VERSION };
         let use_pool = if legacy { 1 } else { pool };
+        if let Some(until) = tcp_until {
+            if tokio::time::Instant::now() >= until {
+                tcp_until = None;
+                ws_refusals = 0;
+            }
+        }
+        let tcp_fallback = tcp_until.is_some();
         // A protocol v2 entry has no WebSocket support: use one plain TCP
-        // connection for the fallback.
-        let transport = if legacy { "tcp" } else { transport };
+        // connection for that fallback. A refused WebSocket handshake on a v3
+        // entry keeps the pool and only changes the transport to plain TCP.
+        let active_transport = if legacy || tcp_fallback { "tcp" } else { transport };
         match connect_session(
             &cfg,
             entry,
@@ -206,7 +218,7 @@ async fn worker(
             &pool_id,
             index,
             use_pool,
-            transport,
+            active_transport,
             proto_req,
         )
         .await
@@ -226,16 +238,18 @@ async fn worker(
                     logger::warn(
                         "relay: entry server is protocol v2; using one tcp connection",
                     );
-                } else if !legacy && transport == "ws" && ws_refused(&text) {
+                } else if !legacy && !tcp_fallback && active_transport == "ws" && ws_refused(&text) {
                     // A short network cut also closes the WebSocket handshake.
-                    // Switch to protocol v2 over TCP only after several
-                    // refusals in a row, like an old entry without WebSocket.
+                    // Use plain TCP with the pool after several refusals in a
+                    // row, then try WebSocket again.
                     ws_refusals += 1;
                     if ws_refusals >= 3 {
-                        shared.legacy.store(true, Ordering::SeqCst);
-                        logger::warn(
-                            "relay: entry server is protocol v2 (no WebSocket); using one tcp connection",
-                        );
+                        tcp_until = Some(tokio::time::Instant::now() + WS_FALLBACK);
+                        ws_refusals = 0;
+                        logger::warn(&format!(
+                            "relay: websocket handshake failed 3 times; using tcp with the pool for {} minutes",
+                            WS_FALLBACK.as_secs() / 60
+                        ));
                     } else {
                         logger::warn(&format!(
                             "relay: connection {}/{} failed: {}; reconnecting",
@@ -259,8 +273,8 @@ async fn worker(
     }
 }
 
-/// The entry closed or refused the WebSocket upgrade. An old (protocol v2)
-/// entry does this, because it only speaks plain TCP.
+/// The entry closed or refused the WebSocket upgrade (this also happens while
+/// the network is cut, or on an old protocol v2 entry without WebSocket).
 fn ws_refused(text: &str) -> bool {
     text.contains("websocket") && !text.contains("timeout")
 }

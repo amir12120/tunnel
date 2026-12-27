@@ -1,5 +1,13 @@
 # Changelog
 
+## v1.1.6
+
+* Write buffer for the tunnel connection: frames that are already waiting for the writer (up to 128 frames) are now coalesced into one write call of up to 128 KB instead of one system call per frame. On WebSocket this also means fewer and larger binary frames. The buffer is reused, so steady traffic allocates less. This lowers CPU per byte on small servers; throughput and memory stay flat in a 480 MiB local long-run test.
+* WebSocket layer: the write path no longer copies the frame buffer for every partial write (`poll_write`, `flush`, `pong`).
+* Relay: a refused WebSocket handshake no longer drops the pool to one protocol v2 TCP connection forever. After three refusals in a row the relay uses plain TCP with the same pool (protocol 3) for 5 minutes, then tries WebSocket again. A real old protocol v2 entry is still detected by its "incompatible protocol version" answer and gets the one-connection fallback.
+* Tests: new unit test for the writer buffer (200 frames of different sizes, slow reader, order and content must stay exact).
+* README (English and Persian): the backpressure section now describes the buffers and explains that socket buffers stay with kernel auto-tuning.
+
 ## v1.1.5
 
 * Fix a crash in the Iran entry server with a connection pool: when two streams changed the pool counts at the same moment, the "least loaded connection" pick could divide by zero and panic. The user connection was then reset ("connection reset by peer"). The counts are now read once per pick. This was the rare reset seen in the end-to-end test with pool 2 and 30 to 50 parallel TCP connections.

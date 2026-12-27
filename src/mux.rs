@@ -32,6 +32,8 @@ pub const TCP_CHUNK: usize = 16 * 1024;
 pub const STREAM_WINDOW: u32 = 1 << 20;
 /// Bound of the frame queue to the writer task (frames).
 pub const WRITE_QUEUE: usize = 128;
+/// Largest number of queued frame bytes written with one write call.
+const WRITE_BATCH: usize = 128 * 1024;
 pub const HEARTBEAT: Duration = Duration::from_secs(10);
 pub const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(35);
 
@@ -101,15 +103,22 @@ impl Frame {
     }
 }
 
+/// Append one encoded frame to a buffer.
+fn append_frame(buf: &mut Vec<u8>, frame: &Frame) {
+    buf.reserve(HEADER + frame.payload.len());
+    buf.push(frame.kind);
+    buf.extend_from_slice(&frame.stream.to_be_bytes());
+    buf.extend_from_slice(&(frame.payload.len() as u32).to_be_bytes());
+    buf.extend_from_slice(&frame.payload);
+}
+
+#[cfg(test)]
 pub async fn write_frame<W: AsyncWrite + Unpin + ?Sized>(writer: &mut W, frame: &Frame) -> io::Result<()> {
     if frame.payload.len() > MAX_PAYLOAD {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "frame payload too large"));
     }
     let mut buf = Vec::with_capacity(HEADER + frame.payload.len());
-    buf.push(frame.kind);
-    buf.extend_from_slice(&frame.stream.to_be_bytes());
-    buf.extend_from_slice(&(frame.payload.len() as u32).to_be_bytes());
-    buf.extend_from_slice(&frame.payload);
+    append_frame(&mut buf, frame);
     writer.write_all(&buf).await?;
     writer.flush().await
 }
@@ -149,6 +158,10 @@ pub struct FrameSender {
 
 /// Start the writer task. It sends a PING when nothing else was written for
 /// `HEARTBEAT`, and marks the connection closed when writing fails.
+///
+/// Frames that are already waiting in the queue are written together with one
+/// write call (up to `WRITE_BATCH` bytes). This is the write buffer: it lowers
+/// the number of system calls and, on WebSocket, the number of small frames.
 pub fn spawn_writer<W: AsyncWrite + Unpin + Send + 'static>(mut writer: W) -> (FrameSender, tokio::task::JoinHandle<()>) {
     let (tx, mut rx) = mpsc::channel::<Frame>(WRITE_QUEUE);
     let closed = Arc::new(AtomicBool::new(false));
@@ -157,19 +170,60 @@ pub fn spawn_writer<W: AsyncWrite + Unpin + Send + 'static>(mut writer: W) -> (F
     let handle = tokio::spawn(async move {
         let mut ticker = tokio::time::interval(HEARTBEAT);
         ticker.tick().await;
+        // Reused for every batch, so steady traffic does not allocate.
+        let mut batch: Vec<u8> = Vec::with_capacity(WRITE_BATCH);
+        let mut pending: Option<Frame> = None;
         loop {
-            let frame = tokio::select! {
-                received = rx.recv() => match received {
-                    Some(frame) => frame,
-                    None => break,
+            let frame = match pending.take() {
+                Some(frame) => frame,
+                None => tokio::select! {
+                    received = rx.recv() => match received {
+                        Some(frame) => frame,
+                        None => break,
+                    },
+                    _ = ticker.tick() => Frame::ping(),
+                    _ = notify.notified() => break,
                 },
-                _ = ticker.tick() => Frame::ping(),
-                _ = notify.notified() => break,
             };
-            if write_frame(&mut writer, &frame).await.is_err() {
+            batch.clear();
+            let mut current = Some(frame);
+            let mut disconnected = false;
+            while let Some(frame) = current.take() {
+                if frame.payload.len() > MAX_PAYLOAD {
+                    disconnected = true;
+                    break;
+                }
+                let size = HEADER + frame.payload.len();
+                if !batch.is_empty() && batch.len() + size > WRITE_BATCH {
+                    // Write the full batch first, then this frame.
+                    pending = Some(frame);
+                    break;
+                }
+                append_frame(&mut batch, &frame);
+                match rx.try_recv() {
+                    Ok(next) => current = Some(next),
+                    Err(mpsc::error::TryRecvError::Empty) => break,
+                    Err(mpsc::error::TryRecvError::Disconnected) => {
+                        disconnected = true;
+                        break;
+                    }
+                }
+            }
+            if batch.is_empty() {
+                if disconnected {
+                    break;
+                }
+                continue;
+            }
+            let written = async {
+                writer.write_all(&batch).await?;
+                writer.flush().await
+            }
+            .await;
+            if written.is_err() {
                 break;
             }
-            if closed.load(Ordering::SeqCst) {
+            if disconnected || closed.load(Ordering::SeqCst) {
                 break;
             }
         }
@@ -574,6 +628,47 @@ mod tests {
         sender.close();
         assert!(!sender.send(Frame::ping()).await);
         handle.abort();
+    }
+
+    #[tokio::test]
+    async fn writer_batches_frames_and_keeps_order_under_backpressure() {
+        let (mut a, b) = tokio::io::duplex(16 * 1024);
+        let (sender, handle) = spawn_writer(b);
+        let mut frames = Vec::new();
+        for i in 0..200u32 {
+            let size = match i % 4 {
+                0 => 1,
+                1 => 100,
+                2 => 7000,
+                _ => 20000,
+            };
+            frames.push(Frame::data(i + 1, vec![(i % 251) as u8; size]));
+        }
+        let to_send = frames.clone();
+        let producer = tokio::spawn(async move {
+            for frame in to_send {
+                assert!(sender.send(frame).await);
+            }
+            // Dropping the last sender ends the writer after the queue drains.
+        });
+        let mut reader = buffered(&mut a);
+        let mut got = Vec::new();
+        loop {
+            let next = tokio::time::timeout(Duration::from_secs(5), read_frame(&mut reader))
+                .await
+                .expect("writer stopped before all frames arrived")
+                .unwrap();
+            match next {
+                Some(frame) => got.push(frame),
+                None => break,
+            }
+        }
+        producer.await.unwrap();
+        handle.await.unwrap();
+        assert_eq!(got.len(), frames.len());
+        for (i, (a, b)) in got.iter().zip(frames.iter()).enumerate() {
+            assert_eq!(a, b, "frame {} differs", i);
+        }
     }
 
     #[test]
