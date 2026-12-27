@@ -6,7 +6,7 @@
 set -euo pipefail
 
 REPO="${TUNNEL_REPO:-amir12120/tunnel}"
-VERSION="${TUNNEL_VERSION:-v1.1.7}"
+VERSION="${TUNNEL_VERSION:-v1.1.8}"
 PREFIX="${TUNNEL_PREFIX:-/opt/tunnel}"
 PACKAGE_URL="${TUNNEL_PACKAGE_URL:-}"
 

@@ -27,9 +27,9 @@ use tokio::sync::{mpsc, Notify};
 pub const HEADER: usize = 9;
 pub const MAX_PAYLOAD: usize = 65535;
 /// Size of one TCP chunk in a DATA frame.
-pub const TCP_CHUNK: usize = 16 * 1024;
+pub const TCP_CHUNK: usize = 32 * 1024;
 /// Initial credit in bytes for each stream or UDP session, in each direction.
-pub const STREAM_WINDOW: u32 = 1 << 20;
+pub const STREAM_WINDOW: u32 = 4 << 20;
 /// Bound of the frame queue to the writer task (frames).
 pub const WRITE_QUEUE: usize = 128;
 /// Largest number of queued frame bytes written with one write call.
@@ -669,6 +669,25 @@ mod tests {
         for (i, (a, b)) in got.iter().zip(frames.iter()).enumerate() {
             assert_eq!(a, b, "frame {} differs", i);
         }
+    }
+
+    #[tokio::test]
+    async fn stream_window_holds_four_mib_and_chunk_fits_one_frame() {
+        assert_eq!(STREAM_WINDOW, 4 * 1024 * 1024);
+        assert!(TCP_CHUNK <= MAX_PAYLOAD);
+        let window = Window::new(STREAM_WINDOW);
+        // A full window of chunks fits without any WINDOW frame from the peer.
+        let chunks = STREAM_WINDOW as usize / TCP_CHUNK;
+        for _ in 0..chunks {
+            assert!(window.reserve(TCP_CHUNK).await);
+        }
+        assert_eq!((STREAM_WINDOW as usize) - chunks * TCP_CHUNK, 0);
+        let w2 = window.clone();
+        let waiter = tokio::spawn(async move { w2.reserve(TCP_CHUNK).await });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(!waiter.is_finished());
+        window.add(TCP_CHUNK as u32);
+        assert!(waiter.await.unwrap());
     }
 
     #[test]

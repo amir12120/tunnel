@@ -1,5 +1,12 @@
 # Changelog
 
+## v1.1.8
+
+* Larger per-stream flow-control window: `STREAM_WINDOW` goes from 1 MiB to 4 MiB per stream and direction. A single TCP stream can now keep `window / RTT` bytes moving; at 150 ms RTT the 1 MiB window capped one stream at about 55 Mbps, and 4 MiB raises that to about 220 Mbps. UDP sessions get the same 4 MiB window. The worst-case buffered data per stream rises from 1 MiB to 4 MiB.
+* Larger TCP chunk in a DATA frame: `TCP_CHUNK` goes from 16 KB to 32 KB. Each 32 KB chunk is still one frame with the 9-byte header (about 0.027% header overhead instead of 0.055%), half as many frames and header parses per byte.
+* Tests: new unit test that a full 4 MiB window of 32 KB chunks is reserved without a WINDOW frame and that the next chunk waits for credit. The WebSocket and TCP pool end-to-end tests send 8 MiB in both directions at the same time.
+* README (English and Persian): chunk size and window size updated in the TCP, backpressure and protocol sections.
+
 ## v1.1.7
 
 * Menu: Edit settings now opens a submenu that lists the settings with their current values: tunnel port, peer IPv6 address, token, and on the foreign server transport and connection pool. You change one setting at a time. The menu stays in this submenu until you pick "0) Back to main menu". Works on the Iran and the foreign menu.
